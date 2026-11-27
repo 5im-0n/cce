@@ -53,6 +53,7 @@ test.after(() => {
  * @param {(config: any) => void} [options.onCreateController] - Controller setup hook.
  * @param {(controller: any) => void} [options.onAttach] - Controller sink setup hook.
  * @param {(controller: any) => void} [options.onAbort] - Synchronous abort hook.
+ * @param {() => Promise<string | undefined>} [options.confirmClose] - Result of the modal close warning.
  * @param {(agent: { cancel: () => void }) => void} [options.onRegisterOwnedAgent] - Registration hook.
  */
 function setup(options = {}) {
@@ -119,8 +120,12 @@ function setup(options = {}) {
           panels.push(panel);
           return panel;
         },
-        showWarningMessage: async (message) => {
+        showWarningMessage: async (message, config, action) => {
           warnings.push(message);
+          if (config?.modal) {
+            assert.equal(action, "Stop and Close");
+            return options.confirmClose ? options.confirmClose() : action;
+          }
         },
         showErrorMessage: async () => {},
       },
@@ -434,14 +439,62 @@ test("closing an agent tab mid-run reports a stop, not a finished result", async
   const view = mountSidebar(manager);
   const run = manager.runVisibleAgents(agentRunOptions());
 
-  // The user closes the stuck agent's tab instead of pressing Stop.
+  // The user confirms closing the stuck agent instead of pressing Stop.
   closeTab(view, "tab-1");
-  assert.deepEqual(tabIds(view), ["sidebar"], "the child is removed synchronously");
-
   const result = await run;
+  assert.deepEqual(tabIds(view), ["sidebar"], "the confirmed close removes the child");
   assert.match(result, /closed its tab/, "the parent is told why it stopped");
   assert.match(result, /half done/);
   assert.doesNotMatch(result, /^Agent 1 result:/m, "the interrupted work is not reported as a result");
+});
+
+test("closing a busy agent prompts once; cancelling leaves it and its sibling running", async () => {
+  const decisions = [deferredJob(), deferredJob()];
+  const jobs = [deferredJob(), deferredJob()];
+  const signals = [];
+  const { manager, warnings } = setup({
+    confirmClose: () => decisions[warnings.length - 1].promise,
+    agentTaskRunner: ({ signal }) => jobs[signals.push(signal) - 1].promise,
+  });
+  const view = mountSidebar(manager);
+  const run = manager.runVisibleAgents(agentRunOptions({ tasks: ["first", "second"] }));
+
+  closeTab(view, "tab-1");
+  closeTab(view, "tab-1");
+  assert.deepEqual(warnings, ["Agent 1 is still working. Stop it and close its tab?"]);
+  assert.deepEqual(tabIds(view), ["sidebar", "tab-1", "tab-2"]);
+  assert.equal(signals[0].aborted, false);
+
+  decisions[0].resolve(undefined);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(tabIds(view), ["sidebar", "tab-1", "tab-2"]);
+  assert.equal(signals[0].aborted, false);
+
+  closeTab(view, "tab-1");
+  assert.equal(warnings.length, 2);
+  decisions[1].resolve("Stop and Close");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(tabIds(view), ["sidebar", "tab-2"]);
+  assert.equal(signals[0].aborted, true);
+  assert.equal(signals[1].aborted, false);
+
+  jobs[0].resolve("partial");
+  jobs[1].resolve("finished");
+  assert.match(await run, /Agent 2 result:\nfinished/);
+  closeTab(view, "tab-2");
+  assert.deepEqual(tabIds(view), ["sidebar"], "a finished agent closes immediately");
+  assert.equal(warnings.length, 2, "no extra prompt for a finished agent");
+});
+
+test("a retained agent tab prompts before interrupting a follow-up chat", async () => {
+  const { manager, controllers, warnings } = setup({ confirmClose: async () => undefined });
+  const view = mountSidebar(manager);
+  await manager.runVisibleAgents(agentRunOptions());
+  controllers.get("tab-1").isBusy = () => true;
+  closeTab(view, "tab-1");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(warnings.length, 1);
+  assert.deepEqual(tabIds(view), ["sidebar", "tab-1"]);
 });
 
 test("stopping the parent still cancels and closes its agent tabs", async () => {

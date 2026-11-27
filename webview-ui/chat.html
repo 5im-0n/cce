@@ -1803,6 +1803,15 @@
       wrap.appendChild(button);
       var closeButton;
       if (!isRoot) {
+        // Prevent middle-button autoscroll; auxclick closes without selecting.
+        wrap.addEventListener("mousedown", function (event) {
+          if (event.button === 1) event.preventDefault();
+        });
+        wrap.addEventListener("auxclick", function (event) {
+          if (event.button !== 1) return;
+          event.preventDefault();
+          close(id);
+        });
         closeButton = document.createElement("button");
         closeButton.type = "button";
         closeButton.className = "close-chat-tab";

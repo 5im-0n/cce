@@ -275,6 +275,31 @@ function createChatManager(context) {
       panelHost: null,
       cancelAgent,
     };
+    const label = "Agent " + (index + 1);
+    let confirmingClose = false;
+    async function requestTabClose() {
+      if (confirmingClose || chats.get(agentId) !== entry) return;
+      // Check on the host: the pane can be hidden or its busy badge stale.
+      // Retained agent tabs can also have a regular chat request in flight.
+      if (entry.cancelAgent || agentChat.isBusy()) {
+        confirmingClose = true;
+        try {
+          const choice = await vscode.window.showWarningMessage(
+            label + " is still working. Stop it and close its tab?",
+            { modal: true },
+            "Stop and Close"
+          );
+          if (choice !== "Stop and Close") return;
+        } catch (e) {
+          log.appendLine("Chat " + agentId + ": could not confirm tab close: " + (e instanceof Error ? e.message : String(e)));
+          return;
+        } finally {
+          confirmingClose = false;
+        }
+      }
+      // The tab may have closed itself or its parent may have closed meanwhile.
+      if (chats.get(agentId) === entry) await closeChat(agentId);
+    }
     chats.set(agentId, entry);
     let unregister = () => {};
     let taskStarted = false;
@@ -295,7 +320,7 @@ function createChatManager(context) {
       }
 
       try {
-        if (!entry.group.addChat(agentChat, "Agent " + (index + 1), task, () => closeChat(agentId))) {
+        if (!entry.group.addChat(agentChat, label, task, requestTabClose)) {
           return { index, outcome: "skipped", reason: "its chat group is no longer open" };
         }
       } catch (e) {
