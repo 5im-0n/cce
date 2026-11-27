@@ -16,6 +16,50 @@
       background: var(--vscode-sideBar-background);
     }
 
+    /* Each conversation keeps its own mounted pane, not a second webview. */
+    .chat-pane {
+      display: flex;
+      flex: 1;
+      flex-direction: column;
+      min-height: 0;
+    }
+    .chat-pane[hidden], .chat-tabs[hidden] { display: none; }
+    .chat-tabs {
+      display: flex;
+      flex-shrink: 0;
+      overflow-x: auto;
+      padding: 2px 6px 0;
+      border-bottom: 1px solid var(--vscode-sideBarSectionHeader-border);
+      background: var(--vscode-editorGroupHeader-tabsBackground, var(--vscode-sideBar-background));
+    }
+    .chat-tab {
+      display: flex;
+      flex-shrink: 0;
+      align-items: center;
+      color: var(--vscode-tab-inactiveForeground, var(--vscode-descriptionForeground));
+      border-bottom: 2px solid transparent;
+    }
+    .chat-tab.active {
+      color: var(--vscode-tab-activeForeground, var(--vscode-foreground));
+      background: var(--vscode-tab-activeBackground, var(--vscode-sideBar-background));
+      border-bottom-color: var(--vscode-tab-activeBorder, var(--vscode-focusBorder));
+    }
+    .chat-tab button {
+      padding: 5px 8px;
+      border: 0;
+      background: transparent;
+      color: inherit;
+      font: inherit;
+      font-size: 12px;
+      white-space: nowrap;
+      cursor: pointer;
+    }
+    .chat-tab button:hover { background: var(--vscode-toolbar-hoverBackground); }
+    .chat-tab button:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: -1px; }
+    .chat-tab button[data-status="approval"] { color: var(--vscode-inputValidation-warningForeground, #cca700); }
+    .chat-tab button[data-status="error"] { color: var(--vscode-errorForeground, #f14c4c); }
+    .chat-tab .close-chat-tab { padding-inline: 5px; font-size: 14px; }
+
     /* ── header ── */
     .chat-header {
       display: flex;
@@ -683,23 +727,25 @@
   </style>
 </head>
 <body>
-
+  <div class="chat-tabs" id="chatTabs" role="tablist" aria-label="CCE chats" hidden></div>
+  <template id="chatPaneTemplate">
+  <section class="chat-pane">
   <!-- ── header ── -->
   <div class="chat-header">
     <h1>Chat</h1>
-    <button class="icon-btn" id="sessionsBtn" title="Sessions">
+    <button class="icon-btn" data-ui="sessionsBtn" title="Sessions">
       <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor">
         <path fill-rule="evenodd" d="M8 1.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13zM0 8a8 8 0 1 1 16 0A8 8 0 0 1 0 8zm7.25-4v4.44l2.9 2.9 1.06-1.06-2.46-2.46V4h-1.5z" clip-rule="evenodd"/>
       </svg>
     </button>
-    <button class="icon-btn" id="newSessionBtn" title="New session">
+    <button class="icon-btn" data-ui="newSessionBtn" title="New session">
       <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor">
         <path d="M1.5 1h9A1.5 1.5 0 0 1 12 2.5v6a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 0 8.5v-6A1.5 1.5 0 0 1 1.5 1zM2 2.5v6h8v-6H2z"/>
         <path d="M4.5 10h7a2 2 0 0 0 2-2V3.5a1.5 1.5 0 0 0-1.5-1.5h-.5v1h.5a.5.5 0 0 1 .5.5V8a1 1 0 0 1-1 1h-7v1z"/>
         <path d="M12.5 13.5h-9A1.5 1.5 0 0 1 2 12v-1H1v1a2.5 2.5 0 0 0 2.5 2.5h9v-1z"/>
       </svg>
     </button>
-    <button class="icon-btn" id="settingsBtn" title="Settings">
+    <button class="icon-btn" data-ui="settingsBtn" title="Settings">
       <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor">
         <path fill-rule="evenodd" d="M9.1 4.4L8.6 2H7.4l-.5 2.4-.7.3-2-1.3-.9.8 1.3 2-.3.7-2.4.5v1.2l2.4.5.3.7-1.3 2 .8.8 2-1.3.7.3.5 2.4h1.2l.5-2.4.7-.3 2 1.3.9-.8-1.3-2 .3-.7 2.4-.5V7.4l-2.4-.5-.3-.7 1.3-2-.8-.8-2 1.3-.7-.3zM9.7 8a1.7 1.7 0 1 1-3.4 0 1.7 1.7 0 0 1 3.4 0z" clip-rule="evenodd"/>
       </svg>
@@ -707,16 +753,16 @@
   </div>
 
   <!-- ── session list dropdown ── -->
-  <div class="session-list" id="sessionList" style="display:none">
+  <div class="session-list" data-ui="sessionList" style="display:none">
     <div class="session-list-header">
       <span>Sessions</span>
-      <button class="icon-btn" id="closeSessions">&times;</button>
+      <button class="icon-btn" data-ui="closeSessions">&times;</button>
     </div>
-    <div id="sessionItems"></div>
+    <div data-ui="sessionItems"></div>
   </div>
 
   <!-- ── messages ── -->
-  <div class="chat-messages" id="messages">
+  <div class="chat-messages" data-ui="messages">
     <div class="empty-state">
       <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
         <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>
@@ -724,34 +770,34 @@
       <div>Ask anything about your code</div>
     </div>
   </div>
-  <div id="copyStatus" class="copy-status" role="status" aria-live="polite" hidden></div>
+  <div data-ui="copyStatus" class="copy-status" role="status" aria-live="polite" hidden></div>
   <!-- ── input ── -->
   <div class="chat-input">
-    <div class="edit-banner" id="editBanner" style="display:none">
+    <div class="edit-banner" data-ui="editBanner" style="display:none">
       <span>Editing message — sending regenerates the reply from this point.</span>
-      <button id="cancelEditBtn">Cancel</button>
+      <button data-ui="cancelEditBtn">Cancel</button>
     </div>
-    <div class="image-preview-strip" id="imagePreviewStrip"></div>
-    <textarea id="userInput" rows="1"
+    <div class="image-preview-strip" data-ui="imagePreviewStrip"></div>
+    <textarea data-ui="userInput" rows="1"
       placeholder="Ask a question... (Enter to send, Shift+Enter for newline)"></textarea>
     <div class="input-toolbar">
-      <button id="attachBtn" class="attach-btn" title="Attach images">
+      <button data-ui="attachBtn" class="attach-btn" title="Attach images">
         <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
           <path d="M5.5 4.5V11a3 3 0 0 0 6 0V4a2 2 0 0 0-4 0v7a1 1 0 0 0 2 0V4"/>
         </svg>
       </button>
       <div class="toolbar-right">
-        <select id="modelSelect">
+        <select data-ui="modelSelect">
           <option value="">No models</option>
         </select>
-        <select id="reasoningSelect" title="Reasoning effort — non-'Off' values require an OpenAI endpoint that supports the Responses API. 'Off' only skips the reasoning parameter (the request then uses the standard chat endpoint); the model may still reason internally on its own.">
+        <select data-ui="reasoningSelect" title="Reasoning effort — non-'Off' values require an OpenAI endpoint that supports the Responses API. 'Off' only skips the reasoning parameter (the request then uses the standard chat endpoint); the model may still reason internally on its own.">
           <option value="off">Off</option>
           <option value="low">Low</option>
           <option value="medium" selected>Medium</option>
           <option value="high">High</option>
           <option value="max">Max</option>
         </select>
-        <button id="sendBtn" title="Send">
+        <button data-ui="sendBtn" title="Send">
           <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor">
             <path d="M15.854.146a.5.5 0 0 1 .113.534l-5 14a.5.5 0 0 1-.934.028L7.76 9.24 3.292 6.967a.5.5 0 0 1 .028-.934l14-5a.5.5 0 0 1 .534.113z"/>
           </svg>
@@ -759,24 +805,29 @@
       </div>
     </div>
   </div>
+  </section>
+  </template>
   <script>
-    var vscode = acquireVsCodeApi();
-    var agentCapacity = null;
-    var messagesEl = document.getElementById("messages");
-    var textarea = document.getElementById("userInput");
-    var sendBtn = document.getElementById("sendBtn");
-    var modelSelect = document.getElementById("modelSelect");
-    var reasoningSelect = document.getElementById("reasoningSelect");
-    var settingsBtn = document.getElementById("settingsBtn");
-    var sessionsBtn = document.getElementById("sessionsBtn");
-    var newSessionBtn = document.getElementById("newSessionBtn");
-    var sessionList = document.getElementById("sessionList");
-    var sessionItems = document.getElementById("sessionItems");
-    var closeSessions = document.getElementById("closeSessions");
-    var attachBtn = document.getElementById("attachBtn");
-    var imagePreviewStrip = document.getElementById("imagePreviewStrip");
-    var editBanner = document.getElementById("editBanner");
-    var cancelEditBtn = document.getElementById("cancelEditBtn");
+  function createChatPane(root, send, updateStatus) {
+    var listeners = new AbortController();
+    var pendingApprovals = new Map();
+    var hiddenScrollTop = 0;
+    function ui(name) { return root.querySelector('[data-ui="' + name + '"]'); }
+    var messagesEl = ui("messages");
+    var textarea = ui("userInput");
+    var sendBtn = ui("sendBtn");
+    var modelSelect = ui("modelSelect");
+    var reasoningSelect = ui("reasoningSelect");
+    var settingsBtn = ui("settingsBtn");
+    var sessionsBtn = ui("sessionsBtn");
+    var newSessionBtn = ui("newSessionBtn");
+    var sessionList = ui("sessionList");
+    var sessionItems = ui("sessionItems");
+    var closeSessions = ui("closeSessions");
+    var attachBtn = ui("attachBtn");
+    var imagePreviewStrip = ui("imagePreviewStrip");
+    var editBanner = ui("editBanner");
+    var cancelEditBtn = ui("cancelEditBtn");
 
     var CONFIGURE_VALUE = "__configure__";
     var currentModelId = "";
@@ -799,7 +850,7 @@
     var pendingCopies = new Map();
     var copySequence = 0;
     var latestCopyId = null;
-    var copyStatus = document.getElementById("copyStatus");
+    var copyStatus = ui("copyStatus");
 
     /** Whether a non-collapsed selection intersects an element (including cross-message selections). */
     function selectionIntersects(el) {
@@ -831,7 +882,7 @@
       });
     }
 
-    document.addEventListener("selectionchange", flushDeferredRenders);
+    document.addEventListener("selectionchange", flushDeferredRenders, { signal: listeners.signal });
     messagesEl.addEventListener("pointerdown", function (e) {
       if (e.button === 0) selectingTranscript = true;
     });
@@ -840,9 +891,9 @@
       // Let click/copy handlers read the existing code text before replacing nodes.
       setTimeout(flushDeferredRenders, 0);
     }
-    document.addEventListener("pointerup", finishTranscriptSelection);
-    document.addEventListener("pointercancel", finishTranscriptSelection);
-    window.addEventListener("blur", finishTranscriptSelection);
+    document.addEventListener("pointerup", finishTranscriptSelection, { signal: listeners.signal });
+    document.addEventListener("pointercancel", finishTranscriptSelection, { signal: listeners.signal });
+    window.addEventListener("blur", finishTranscriptSelection, { signal: listeners.signal });
     messagesEl.addEventListener("focusout", function () { setTimeout(flushDeferredRenders, 0); });
 
     /** Reset transient state when explicitly replacing the transcript. */
@@ -870,7 +921,7 @@
         finishCopy({ requestId: requestId, ok: false, error: "No clipboard confirmation received. Please try again." });
       }, 10000);
       pendingCopies.set(requestId, { button: button, label: label, timer: timer });
-      vscode.postMessage({ type: "copyText", requestId: requestId, text: text });
+      send({ type: "copyText", requestId: requestId, text: text });
     }
 
     /** Correlate acknowledgements; stale replies cannot overwrite newer feedback. */
@@ -977,7 +1028,7 @@
     var stickToBottom = true;
 
     function scrollToBottom() {
-      if (stickToBottom && !selectingTranscript && !selectionIntersects(messagesEl)) {
+      if (!root.hidden && stickToBottom && !selectingTranscript && !selectionIntersects(messagesEl)) {
         messagesEl.scrollTop = messagesEl.scrollHeight;
       }
     }
@@ -985,7 +1036,7 @@
     // Only real user scrolling (or returning to the bottom) changes the stick
     // state; programmatic scrolls land exactly at the bottom and keep it true.
     messagesEl.addEventListener("scroll", function () {
-      stickToBottom = isNearBottom();
+      if (!root.hidden) stickToBottom = isNearBottom();
     });
 
     // ── send ──
@@ -1015,7 +1066,7 @@
           });
         }
       }
-      vscode.postMessage(payload);
+      send(payload);
       textarea.value = "";
       autoResize();
       attachedImages = [];
@@ -1044,7 +1095,7 @@
       editingId = id;
       editPending = true;
       showEditBanner();
-      vscode.postMessage({ type: "editMessage", id: id });
+      send({ type: "editMessage", id: id });
     }
 
     function cancelEdit() {
@@ -1138,6 +1189,7 @@
 
     // ── approval cards ──
     function renderApprovalRequest(m) {
+      if (pendingApprovals.has(m.approvalId)) return;
       hideThinking();
       closeStream();
       var card = document.createElement("div");
@@ -1147,7 +1199,7 @@
       var isMcp = m.toolName.indexOf("mcp__") === 0;
       var note = "";
       if (m.toolName === "agent") {
-        note = "<div class='ac-note'>Approving spawns sub-agent tabs. Each one asks for its own tool approvals in its own tab, like a chat you started.</div>";
+        note = "<div class='ac-note'>Approving opens agent tabs above this chat. Each agent asks for its own tool approvals.</div>";
       } else if (isMcp) {
         note = "<div class='ac-note'>Approval is per server and applies to all tools this server exposes. \"Allow for this session\" covers every tool on this server until the session changes.</div>";
       }
@@ -1190,35 +1242,35 @@
         "<div class='ac-args'>" + escH(m.args || "") + "</div>" +
         "<div class='ac-actions'>" + actions + "</div>";
       messagesEl.appendChild(card);
+      pendingApprovals.set(m.approvalId, card);
+      updateStatus(isStreaming, true);
       scrollToBottom();
 
       card.querySelectorAll(".ac-actions button").forEach(function(btn) {
         btn.addEventListener("click", function() {
-          if (card.classList.contains("resolved")) return;
-          card.classList.add("resolved");
-          vscode.postMessage({ type: "approvalResponse", approvalId: m.approvalId, decision: btn.dataset.d });
-          var actions = card.querySelector(".ac-actions");
-          actions.innerHTML = "";
-          var state = document.createElement("div");
-          state.className = "ac-state " + (btn.dataset.d === "deny" ? "denied" : "approved");
-          state.textContent = btn.dataset.d === "deny" ? "Denied" : "Approved \u2014 running\u2026";
-          card.appendChild(state);
+          if (!pendingApprovals.has(m.approvalId)) return;
+          var decision = btn.dataset.d;
+          resolveApproval(m.approvalId, decision === "deny" ? "Denied" : null);
+          send({ type: "approvalResponse", approvalId: m.approvalId, decision: decision });
         });
       });
     }
 
-    // Mark any still-pending approval cards as cancelled (e.g. user hit Stop,
-    // the request timed out, or the request errored). Buttons are disabled.
+    function resolveApproval(id, reason) {
+      var card = pendingApprovals.get(id);
+      if (!card) return;
+      pendingApprovals.delete(id);
+      card.classList.add("resolved");
+      card.querySelector(".ac-actions").innerHTML = "";
+      var state = document.createElement("div");
+      state.className = "ac-state " + (reason ? "denied" : "approved");
+      state.textContent = reason || "Approved — running…";
+      card.appendChild(state);
+      updateStatus(isStreaming, pendingApprovals.size > 0);
+    }
+
     function cancelPendingApprovalCards() {
-      messagesEl.querySelectorAll(".approval-card:not(.resolved)").forEach(function(card) {
-        card.classList.add("resolved");
-        var actions = card.querySelector(".ac-actions");
-        if (actions) actions.innerHTML = "";
-        var state = document.createElement("div");
-        state.className = "ac-state denied";
-        state.textContent = "Cancelled";
-        card.appendChild(state);
-      });
+      pendingApprovals.forEach(function (_, id) { resolveApproval(id, "Cancelled"); });
     }
 
     // ── markdown renderer (uses marked library) ──
@@ -1230,6 +1282,7 @@
 
     // ── textarea auto-resize ──
     function autoResize() {
+      if (root.hidden) return;
       textarea.style.height = "auto";
       textarea.style.height = textarea.scrollHeight + "px";
     }
@@ -1289,6 +1342,7 @@
         sendBtn.title = "Send";
       }
       refreshEditButtons();
+      updateStatus(isStreaming, pendingApprovals.size > 0);
     }
 
     // ── model dropdown ──
@@ -1340,52 +1394,51 @@
     });
     sendBtn.addEventListener("click", function () {
       if (isStreaming) {
-        vscode.postMessage({ type: "cancelMessage" });
+        send({ type: "cancelMessage" });
       } else {
         sendMessage();
       }
     });
 
     attachBtn.addEventListener("click", function () {
-      vscode.postMessage({ type: "attachImage" });
+      send({ type: "attachImage" });
     });
 
     modelSelect.addEventListener("change", function () {
       var v = modelSelect.value;
       if (v === CONFIGURE_VALUE) {
-        vscode.postMessage({ type: "configureModels" });
+        send({ type: "configureModels" });
         modelSelect.value = currentModelId;
         return;
       }
       if (v) {
         currentModelId = v;
-        vscode.postMessage({ type: "setModel", modelId: v });
+        send({ type: "setModel", modelId: v });
       }
     });
 
     reasoningSelect.addEventListener("change", function () {
-      vscode.postMessage({ type: "setReasoningEffort", effort: reasoningSelect.value });
+      send({ type: "setReasoningEffort", effort: reasoningSelect.value });
     });
 
     settingsBtn.addEventListener("click", function () {
-      vscode.postMessage({ type: "configureModels" });
+      send({ type: "configureModels" });
     });
 
     sessionsBtn.addEventListener("click", function () {
-      vscode.postMessage({ type: "requestSessions" });
+      send({ type: "requestSessions" });
       sessionList.style.display = sessionList.style.display === "none" ? "" : "none";
     });
     closeSessions.addEventListener("click", function () {
       sessionList.style.display = "none";
     });
     newSessionBtn.addEventListener("click", function () {
-      vscode.postMessage({ type: "newSession" });
+      send({ type: "newSession" });
       sessionList.style.display = "none";
     });
 
     // ── host messages ──
-    window.addEventListener("message", function (e) {
-      var m = e.data;
+    function receive(m) {
 
       if (m.type === "copyResult") {
         finishCopy(m);
@@ -1410,6 +1463,8 @@
       } else if (m.type === "historyRestored") {
         // Clear and rebuild all messages
         resetTranscriptCopyState();
+        pendingApprovals.clear();
+        updateStatus(isStreaming, false);
         closeStream();
         hideThinking();
         toolBoxes = {};
@@ -1527,6 +1582,10 @@
         scrollToBottom();
       } else if (m.type === "approvalRequest") {
         renderApprovalRequest(m);
+      } else if (m.type === "approvalResolved") {
+        resolveApproval(m.approvalId, m.reason);
+      } else if (m.type === "userMessage") {
+        addMsg("user", m.text, m.messageId);
       } else if (m.type === "partialResponse") {
         hideThinking();
         if (currentMode !== "text") {
@@ -1575,7 +1634,7 @@
         renderImagePreviews();
         autoResize();
         showEditBanner();
-        textarea.focus();
+        if (!root.hidden) textarea.focus();
       } else if (m.type === "editRejected") {
         // Stale webview state (e.g. the message is no longer the most recent
         // or a response is streaming). Stay out of edit mode.
@@ -1602,15 +1661,8 @@
         // without this the composer would keep offering Send while the agent
         // works — and its Stop button would be unreachable.
         setBusy(!!m.busy);
-      } else if (m.type === "agentCapacityChanged") {
-        agentCapacity = m.capacity;
-      } else if (m.type === "persistPanelState") {
-        // Editor tabs only: remember which session this tab shows. VS Code
-        // keeps this value across a window reload and hands it back to the
-        // extension, which reopens the same conversation in the same tab.
-        vscode.setState({ sessionId: m.sessionId || null });
       }
-    });
+    }
 
     function closeStream() {
       streamingEl = null;
@@ -1646,30 +1698,191 @@
       sessionItems.querySelectorAll('.session-item').forEach(function(el) {
         el.addEventListener('click', function(e) {
           if (e.target.classList.contains('si-del') || e.target.classList.contains('si-tab')) return;
-          vscode.postMessage({ type: 'switchSession', sessionId: el.dataset.id });
+          send({ type: 'switchSession', sessionId: el.dataset.id });
           sessionList.style.display = 'none';
         });
       });
       sessionItems.querySelectorAll('.si-tab').forEach(function(btn) {
         btn.addEventListener('click', function(e) {
           e.stopPropagation();
-          vscode.postMessage({ type: 'openChatTab', sessionId: btn.dataset.id });
+          send({ type: 'openChatTab', sessionId: btn.dataset.id });
           sessionList.style.display = 'none';
         });
       });
       sessionItems.querySelectorAll('.si-del').forEach(function(btn) {
         btn.addEventListener('click', function(e) {
           e.stopPropagation();
-          vscode.postMessage({ type: 'deleteSession', sessionId: btn.dataset.id });
+          send({ type: 'deleteSession', sessionId: btn.dataset.id });
         });
       });
     }
 
-    textarea.focus();
-    // Ask for the full state once the document is live. The host also replays
-    // it when a view is attached, but those posts can precede this script and
-    // be dropped — this request guarantees the webview starts in sync.
-    vscode.postMessage({ type: "requestState" });
+    return {
+      receive: receive,
+      focus: function () { textarea.focus(); },
+      setVisible: function (visible) {
+        if (visible === !root.hidden) return;
+        if (!visible) hiddenScrollTop = messagesEl.scrollTop;
+        root.hidden = !visible;
+        if (visible) {
+          autoResize();
+          flushDeferredRenders();
+          messagesEl.scrollTop = stickToBottom ? messagesEl.scrollHeight : hiddenScrollTop;
+        }
+      },
+      dispose: function () {
+        listeners.abort();
+        resetTranscriptCopyState();
+        root.remove();
+      }
+    };
+  }
+
+  // One host connection; each pane keeps its own DOM, draft and event handlers.
+  (function () {
+    var vscode = acquireVsCodeApi();
+    var bar = document.getElementById("chatTabs");
+    var template = document.getElementById("chatPaneTemplate");
+    var tabs = new Map();
+    var activeId = null;
+    var statuses = {
+      running: ["◐", "Running"],
+      approval: ["⚠", "Needs approval"],
+      ok: ["✓", "Finished"],
+      stopped: ["■", "Stopped"],
+      error: ["!", "Failed"],
+      budget: ["◑", "Context limit reached"]
+    };
+
+    function updateTab(entry) {
+      var status = entry.approval ? "approval" : entry.busy ? "running" : entry.status;
+      var badge = entry.isRoot ? null : statuses[status];
+      if (badge) entry.button.dataset.status = status;
+      else delete entry.button.dataset.status;
+      entry.button.textContent = (badge ? badge[0] + " " : "") + entry.label;
+      entry.button.setAttribute("aria-label", entry.label + (badge ? ": " + badge[1] : ""));
+      entry.button.title = [badge && badge[1], entry.task].filter(Boolean).join("\n");
+    }
+
+    function select(id) {
+      if (id === activeId || !tabs.has(id)) return;
+      activeId = id;
+      tabs.forEach(function (entry, key) {
+        var selected = key === id;
+        entry.wrap.classList.toggle("active", selected);
+        entry.button.setAttribute("aria-selected", String(selected));
+        entry.button.tabIndex = selected ? 0 : -1;
+        entry.pane.setVisible(selected);
+      });
+      if (!bar.hidden) tabs.get(id).wrap.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
+
+    function close(id) {
+      vscode.postMessage({ type: "closeChatTab", chatId: id });
+    }
+
+    function addTab(id, isRoot) {
+      var root = template.content.firstElementChild.cloneNode(true);
+      root.hidden = true;
+      root.id = "chat-pane-" + id;
+      root.setAttribute("role", "tabpanel");
+      document.body.appendChild(root);
+
+      var wrap = document.createElement("div");
+      wrap.className = "chat-tab";
+      wrap.setAttribute("role", "presentation");
+      var button = document.createElement("button");
+      button.type = "button";
+      button.id = "chat-tab-" + id;
+      button.setAttribute("role", "tab");
+      button.setAttribute("aria-controls", root.id);
+      button.setAttribute("aria-selected", "false");
+      button.tabIndex = -1;
+      root.setAttribute("aria-labelledby", button.id);
+      button.addEventListener("click", function () { select(id); });
+      wrap.appendChild(button);
+      var closeButton;
+      if (!isRoot) {
+        closeButton = document.createElement("button");
+        closeButton.type = "button";
+        closeButton.className = "close-chat-tab";
+        closeButton.textContent = "×";
+        closeButton.tabIndex = -1; // Delete on the focused tab is the keyboard equivalent.
+        closeButton.addEventListener("click", function () { close(id); });
+        wrap.appendChild(closeButton);
+      }
+      bar.appendChild(wrap);
+      var entry = { root: root, wrap: wrap, button: button, closeButton: closeButton, isRoot: isRoot };
+      entry.pane = createChatPane(root, function (message) {
+        vscode.postMessage(Object.assign({}, message, { chatId: id }));
+      }, function (busy, approval) {
+        if (entry.busy === busy && entry.approval === approval) return;
+        entry.busy = busy;
+        entry.approval = approval;
+        updateTab(entry);
+      });
+      tabs.set(id, entry);
+      return entry;
+    }
+
+    function syncTabs(message) {
+      var firstRender = tabs.size === 0;
+      var ids = new Set(message.tabs.map(function (tab) { return tab.chatId; }));
+      var lostFocus = false;
+      tabs.forEach(function (entry, id) {
+        if (ids.has(id)) return;
+        lostFocus = lostFocus || entry.wrap.contains(document.activeElement) || entry.root.contains(document.activeElement);
+        entry.pane.dispose();
+        entry.wrap.remove();
+        tabs.delete(id);
+      });
+      message.tabs.forEach(function (tab) {
+        var entry = tabs.get(tab.chatId) || addTab(tab.chatId, tab.chatId === message.rootChatId);
+        entry.label = tab.label;
+        entry.task = tab.task;
+        entry.status = tab.status;
+        updateTab(entry);
+        if (entry.closeButton) {
+          entry.closeButton.title = "Close " + tab.label + " (Delete)";
+          entry.closeButton.setAttribute("aria-label", "Close " + tab.label);
+        }
+      });
+      bar.hidden = tabs.size <= 1;
+      var main = tabs.get(message.rootChatId);
+      if (!tabs.has(activeId)) select(message.rootChatId);
+      if (main && (firstRender || (lostFocus && bar.hidden))) main.pane.focus();
+      else if (lostFocus && tabs.has(activeId)) tabs.get(activeId).button.focus();
+    }
+
+    bar.addEventListener("keydown", function (event) {
+      var ids = Array.from(tabs.keys());
+      var index = ids.indexOf(activeId);
+      if (index < 0) return;
+      if (event.key === "Delete" && !tabs.get(activeId).isRoot) {
+        event.preventDefault();
+        close(activeId);
+        return;
+      }
+      if (event.key === "ArrowRight") index = (index + 1) % ids.length;
+      else if (event.key === "ArrowLeft") index = (index + ids.length - 1) % ids.length;
+      else if (event.key === "Home") index = 0;
+      else if (event.key === "End") index = ids.length - 1;
+      else return;
+      event.preventDefault();
+      select(ids[index]);
+      tabs.get(ids[index]).button.focus();
+    });
+
+    window.addEventListener("message", function (event) {
+      var message = event.data;
+      if (!message) return;
+      if (message.type === "chatTabs") syncTabs(message);
+      else if (message.type === "selectChat") select(message.chatId);
+      else if (message.type === "persistPanelState") vscode.setState({ sessionId: message.sessionId || null });
+      else if (tabs.has(message.chatId)) tabs.get(message.chatId).pane.receive(message);
+    });
+    vscode.postMessage({ type: "requestChatGroup" });
+  })();
   </script>
 </body>
 </html>

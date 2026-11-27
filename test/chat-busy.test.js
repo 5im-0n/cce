@@ -125,6 +125,7 @@ function setup(options = {}) {
     [file("src/chat/approvals.js")]: {
       createApprovalGate: () => ({
         request: async () => ({ decision: "allow", mode: "auto" }),
+        replayPending: () => {},
         handleResponse: () => {},
         rejectAll: () => {},
         resetSession: () => {},
@@ -326,13 +327,21 @@ for (const stage of ["getApiKey", "fetchMcpTools"]) {
           "the accepted request is not reported as an error"
         );
 
+        const userAccepted = finish !== "Stop" || stage !== "getApiKey";
+        const expectedUser = userAccepted ? [{ id: firstId, content: "first request" }] : [];
+        assert.deepEqual(
+          posted.filter((m) => m.type === "userMessage"),
+          startedBy === "agent" && userAccepted ? [{ type: "userMessage", messageId: firstId, text: "first request" }] : [],
+          "only an accepted, host-started turn posts the task to the live pane"
+        );
+
         // Read the host's transcript only after checking busy transitions:
         // requestState deliberately posts another busyChanged replay.
         controller.handleMessage({ type: "requestState" });
         const history = posted.filter((m) => m.type === "historyRestored").at(-1).messages;
         assert.deepEqual(
           history.filter((m) => m.role === "user").map((m) => ({ id: m.id, content: m.content })),
-          finish === "Stop" && stage === "getApiKey" ? [] : [{ id: firstId, content: "first request" }],
+          expectedUser,
           "neither overlapping send appends a user message"
         );
       });

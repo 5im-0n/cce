@@ -36,12 +36,12 @@ const log = require("../config/log").get();
 /**
  * Create the approval gate for one chat.
  * @param {ApprovalGateOptions} options
- * @returns {{ request: (toolName: string, args: Record<string, any>) => Promise<ApprovalDecision>, handleResponse: (msg: any) => void, rejectAll: (reason: string) => void, resetSession: () => void, dispose: () => void }}
+ * @returns {{ request: (toolName: string, args: Record<string, any>) => Promise<ApprovalDecision>, replayPending: () => void, handleResponse: (msg: any) => void, rejectAll: (reason: string) => void, resetSession: () => void, dispose: () => void }}
  */
 function createApprovalGate(options) {
   const { post, isVisible, getWarnings } = options;
 
-  // approvalId -> { resolve, timer, toolName }
+  // approvalId -> { resolve, timer, payload }
   const pending = new Map();
   // Tool names approved "for this session" (cleared on session change)
   const sessionApprovals = new Set();
@@ -82,16 +82,6 @@ function createApprovalGate(options) {
     return new Promise((resolve) => {
       const approvalId = "apr-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8);
       const risk = approval.classifyTool(toolName);
-      const timer = setTimeout(() => {
-        log.appendLine("Approval: " + approvalId + " (" + toolName + ") timed out");
-        pending.delete(approvalId);
-        resolve({ decision: "deny", mode, reason: "Approval request timed out" });
-      }, approval.APPROVAL_TIMEOUT_MS);
-
-      pending.set(approvalId, { resolve, timer, toolName });
-
-      log.appendLine("Approval: requesting approval for " + toolName + " (" + approvalId + ")");
-      post({ type: "toolStatus", text: "Awaiting approval: " + toolName + toolStatusSuffix(toolName, args) });
 
       // Include the server name for MCP tools so the card can show a
       // readable label and offer server-level actions.
@@ -107,7 +97,7 @@ function createApprovalGate(options) {
         warnings = [];
       }
 
-      post({
+      const payload = {
         type: "approvalRequest",
         approvalId,
         toolName,
@@ -119,8 +109,25 @@ function createApprovalGate(options) {
         // Optional additive field: other chats currently modifying the same
         // target. Rendered as a warning row by the webview.
         conflicts: warnings.length > 0 ? warnings : undefined,
-      });
+      };
+      const timer = setTimeout(() => {
+        log.appendLine("Approval: " + approvalId + " (" + toolName + ") timed out");
+        pending.delete(approvalId);
+        const reason = "Approval request timed out";
+        resolve({ decision: "deny", mode, reason });
+        post({ type: "approvalResolved", approvalId, reason });
+      }, approval.APPROVAL_TIMEOUT_MS);
+      pending.set(approvalId, { resolve, timer, payload });
+
+      log.appendLine("Approval: requesting approval for " + toolName + " (" + approvalId + ")");
+      post({ type: "toolStatus", text: "Awaiting approval: " + toolName + toolStatusSuffix(toolName, args) });
+      post(payload);
     });
+  }
+
+  /** Replay the original cards to a ready webview without restarting their timers. */
+  function replayPending() {
+    for (const { payload } of pending.values()) post(payload);
   }
 
   /**
@@ -133,12 +140,13 @@ function createApprovalGate(options) {
     clearTimeout(entry.timer);
     pending.delete(msg.approvalId);
 
-    const serverId = approval.getMcpServerId(entry.toolName);
+    const { toolName } = entry.payload;
+    const serverId = approval.getMcpServerId(toolName);
     const isMcp = serverId !== null;
 
     switch (msg.decision) {
       case "allow":
-        log.appendLine("Approval: " + entry.toolName + " allowed");
+        log.appendLine("Approval: " + toolName + " allowed");
         entry.resolve({ decision: "allow", mode: "ask" });
         break;
       case "allowSession":
@@ -148,8 +156,8 @@ function createApprovalGate(options) {
           log.appendLine("Approval: MCP server " + serverId + " allowed for session");
           sessionServerApprovals.add(serverId);
         } else {
-          log.appendLine("Approval: " + entry.toolName + " allowed for session");
-          sessionApprovals.add(entry.toolName);
+          log.appendLine("Approval: " + toolName + " allowed for session");
+          sessionApprovals.add(toolName);
         }
         entry.resolve({ decision: "allow", mode: "ask" });
         break;
@@ -159,18 +167,19 @@ function createApprovalGate(options) {
           void Settings.setMcpApprovalMode(serverId, "auto");
           entry.resolve({ decision: "allow", mode: "auto" });
         } else {
-          log.appendLine("Approval: " + entry.toolName + " set to always allow");
-          void Settings.setToolApprovalMode(entry.toolName, "auto");
-          sessionApprovals.add(entry.toolName);
+          log.appendLine("Approval: " + toolName + " set to always allow");
+          void Settings.setToolApprovalMode(toolName, "auto");
+          sessionApprovals.add(toolName);
           entry.resolve({ decision: "allow", mode: "auto" });
         }
         break;
       case "deny":
       default:
-        log.appendLine("Approval: " + entry.toolName + " denied");
+        log.appendLine("Approval: " + toolName + " denied");
         entry.resolve({ decision: "deny", mode: "ask", reason: "Denied by user" });
         break;
     }
+    post({ type: "approvalResolved", approvalId: msg.approvalId });
   }
 
   /**
@@ -178,11 +187,13 @@ function createApprovalGate(options) {
    * @param {string} reason
    */
   function rejectAll(reason) {
-    for (const [, entry] of pending) {
+    const entries = Array.from(pending);
+    pending.clear();
+    for (const [approvalId, entry] of entries) {
       clearTimeout(entry.timer);
       entry.resolve({ decision: "deny", mode: "ask", reason });
+      post({ type: "approvalResolved", approvalId, reason });
     }
-    pending.clear();
   }
 
   /** Drop session-scoped approvals — the user is moving to another session. */
@@ -193,6 +204,7 @@ function createApprovalGate(options) {
 
   return {
     request,
+    replayPending,
     handleResponse,
     rejectAll,
     resetSession,

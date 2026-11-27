@@ -5,7 +5,7 @@ const log = require("../config/log").get();
 const { createChatController } = require("./controller");
 const { createActivityRegistry } = require("./activity");
 const { createOwnership } = require("./ownership");
-const { createSidebarViewHost, createEditorChatPanel, attachEditorChatPanel } = require("./view");
+const { createChatGroup, createSidebarViewHost, createEditorChatPanel, attachEditorChatPanel } = require("./view");
 const { withoutEmptySessions } = require("../config/sessionStore");
 const { PANEL_VIEW_TYPE, decodePanelState } = require("./panel-state");
 const { normalizeTasks, formatAgentReport } = require("./agent-run");
@@ -13,29 +13,27 @@ const { normalizeTasks, formatAgentReport } = require("./agent-run");
 /**
  * Owns every open chat and the rules that keep them from fighting.
  *
- * The sidebar chat is created lazily on first `resolveWebviewView`. Editor-tab
- * chats are created by `openChatTab`. Exactly one chat may own a session at a
- * time: attempting to open a session that another tab already holds reveals
- * that tab instead of forking the conversation.
+ * The sidebar and each editor root own a group of chats in one webview. The
+ * sidebar group is created lazily and outlives the view; editor groups are
+ * created by `openChatTab` or restoration. Exactly one chat may own a session
+ * at a time: reopening it reveals that chat's pane in its group.
  */
 
 /** @type {string} */
 const SIDEBAR_CHAT_ID = "sidebar";
 
 /**
- * @typedef {import("./controller").ChatController} ChatController
+ * @typedef {ReturnType<typeof createChatController>} ChatController
  */
 
 /**
  * @typedef {Object} OpenChat
  * @property {ChatController} controller
- * @property {{ setTitle: (title: string) => void, reveal: () => void, panel: vscode.WebviewPanel } | null} panelHost
- * @property {boolean} [agentRunning]
- * @property {string} [parentChatId]
+ * @property {ReturnType<typeof createChatGroup>} group
+ * @property {string} rootChatId
+ * @property {ReturnType<typeof createEditorChatPanel> | null} panelHost - Only editor roots have a host.
+ * @property {string} [parentChatId] - Immediate owner, even after the agent run settles.
  * @property {(options?: { closeTab?: boolean, reason?: string }) => void} [cancelAgent]
- * @property {() => void} [onAgentTabClosed] - This chat's tab was closed while it
- *   was still running a sub-agent task: stop the run so the parent is not told
- *   the interrupted work finished.
  */
 
 /**
@@ -50,9 +48,9 @@ function createChatManager(context) {
   // unwinding, and it must occupy its slot until that work actually settles.
   let agentJobCount = 0;
 
-  /** @type {string | null} */
-  let sidebarChatId = null;
-  let nextPanelNumber = 1;
+  /** @type {OpenChat | null} */
+  let sidebarRoot = null;
+  let nextChatNumber = 1;
   let disposed = false;
   /** @type {(() => void) | null} */
   let unregisterSettingsListener = null;
@@ -132,7 +130,7 @@ function createChatManager(context) {
    */
   function cancelAgentsForParent(parentChatId) {
     for (const agent of chats.values()) {
-      if (agent.parentChatId === parentChatId && agent.agentRunning && agent.cancelAgent) {
+      if (agent.parentChatId === parentChatId && agent.cancelAgent) {
         agent.cancelAgent({ reason: "its parent request was stopped" });
       }
     }
@@ -152,7 +150,7 @@ function createChatManager(context) {
    */
   async function runVisibleAgents(options) {
     const parentChat = chats.get(options.parentChatId);
-    if (!parentChat) return "Error: parent chat is no longer open.";
+    if (disposed || !parentChat) return "Error: parent chat is no longer open.";
     // A malformed `tasks` argument must not throw inside the tool loop: the
     // model would get a protocol error instead of something it can correct.
     const tasks = normalizeTasks(options.tasks);
@@ -175,8 +173,7 @@ function createChatManager(context) {
     }
     const accepted = tasks.slice(0, available);
 
-    // Reserve before any async work (MCP discovery/panel setup) to close the
-    // race between simultaneous agent tool calls.
+    // Reserve before setup to close the race between simultaneous agent calls.
     agentJobCount += accepted.length;
 
     /** @type {Array<Promise<import("./agent-run").AgentTaskReport>>} */
@@ -215,10 +212,8 @@ function createChatManager(context) {
   }
 
   /**
-   * Create and run one child chat. Its webview receives streamed content and
-   * tool updates through the same controller protocol used by ordinary chats,
-   * and it asks for its own tool approvals in its own tab — exactly like a chat
-   * the user started.
+   * Run one child in the parent's group. It has its own transcript and tool
+   * approvals, but no separate VS Code panel.
    *
    * @param {import("./agent-run").AgentRunOptions & { parentChatId: string }} options
    * @param {string} task
@@ -235,10 +230,9 @@ function createChatManager(context) {
     }
 
     const agentId = newChatId();
-    /** @type {import("./controller").ChatController} */
     let agentChat;
     try {
-      agentChat = buildController(agentId, {
+      agentChat = createController(agentId, {
         isAgent: true,
         modelId: options.modelConfig.id,
         reasoningEffort: options.reasoningEffort,
@@ -247,106 +241,75 @@ function createChatManager(context) {
       const reason = e instanceof Error ? e.message : String(e);
       return { index, outcome: "error", reason: "the agent chat could not be created: " + reason };
     }
+    if (chats.get(options.parentChatId) !== parent) {
+      agentChat.dispose();
+      ownership.releaseAll(agentId);
+      return { index, outcome: "skipped", reason: "its parent chat closed" };
+    }
 
     const agentAbortController = new AbortController();
     const abortFromParent = () => agentAbortController.abort();
-    const entry = chats.get(agentId);
-    if (!entry) {
-      agentChat.dispose();
-      return { index, outcome: "error", reason: "the agent chat could not be created" };
-    }
-    entry.agentRunning = true;
-    entry.parentChatId = options.parentChatId;
+    let stoppedBy = "";
 
-    /** Why the run ended early, when the user caused it. */
-    let stoppedBy = /** @type {string | null} */ (null);
-    let cancellationHandled = false;
-    let tabClosureHandled = false;
-
-    /**
-     * Abort this run. Reached from three places, each of which must say why:
-     * the tab's own Stop (`onSelfStop`), closing the tab (through `closeChat`),
-     * and the parent stopping its agents.
-     * @param {{ closeTab?: boolean, reason?: string }} [cancelOptions]
-     */
-    const cancelAgent = (cancelOptions = {}) => {
-      try {
-        // The parent's signal can abort this signal before its owned-agent
-        // callback runs. That does NOT mean approvals/controller cleanup ran.
-        if (!cancellationHandled) {
-          cancellationHandled = true; // guard synchronous abort re-entry
-          stoppedBy = cancelOptions.reason || "the user stopped it";
-          agentAbortController.abort();
-          agentChat.abortAll();
-        }
-      } finally {
-        // A later parent stop may still close a tab kept open by its own Stop.
-        // Track closure separately from cancellation, and keep the callback
-        // registered until the job settles.
-        const current = chats.get(agentId);
-        if (cancelOptions.closeTab !== false && !tabClosureHandled && current && current.panelHost) {
-          tabClosureHandled = true;
-          current.panelHost.panel.dispose();
-        }
+    /** @type {NonNullable<OpenChat["cancelAgent"]>} */
+    const cancelAgent = ({ closeTab = true, reason = "the user stopped it" } = {}) => {
+      if (closeTab) {
+        // Remove the subtree before abort callbacks can re-enter the manager.
+        // This also lets a parent Stop close a tab kept by an earlier local Stop.
+        void closeChat(agentId, reason);
+        return;
       }
+      // The parent's signal can abort this signal before its owned-agent
+      // callback runs. Signal propagation alone does not clean up approvals.
+      if (stoppedBy) return;
+      stoppedBy = reason;
+      agentAbortController.abort();
+      agentChat.abortAll();
     };
-    entry.cancelAgent = cancelAgent;
-    // A closed tab means the same thing as Stop. `closeChat` runs *after* the
-    // panel is gone, so it is the reliable place to notice it: the panel's own
-    // dispose event is the only signal a user-closed agent tab leaves behind.
-    entry.onAgentTabClosed = () => {
-      if (!entry.agentRunning) return; // auto-close after a finished run
-      cancelAgent({ closeTab: false, reason: "the user closed its tab" });
+    /** @type {OpenChat} */
+    const entry = {
+      controller: agentChat,
+      group: parent.group,
+      rootChatId: parent.rootChatId,
+      parentChatId: options.parentChatId,
+      panelHost: null,
+      cancelAgent,
     };
+    chats.set(agentId, entry);
     let unregister = () => {};
     let taskStarted = false;
+    /** @type {import("./agent-run").AgentTaskReport} */
+    let report;
     try {
       if (options.signal) {
         if (options.signal.aborted) abortFromParent();
         else options.signal.addEventListener("abort", abortFromParent, { once: true });
       }
-      // Include registration and panel setup in cleanup: either can throw or
-      // synchronously cancel a reserved job before its task ever starts.
       if (typeof parent.controller.registerOwnedAgent === "function") {
         unregister = parent.controller.registerOwnedAgent({
           cancel: () => cancelAgent({ reason: "its parent request was stopped" }),
         });
       }
-      if (agentAbortController.signal.aborted) {
+      if (agentAbortController.signal.aborted || chats.get(agentId) !== entry) {
         return { index, outcome: "skipped", reason: "the run was cancelled before its tab opened" };
       }
 
       try {
-        entry.panelHost = createEditorChatPanel(context, agentChat, closeChat, { preserveFocus: true });
+        if (!entry.group.addChat(agentChat, "Agent " + (index + 1), task, () => closeChat(agentId))) {
+          return { index, outcome: "skipped", reason: "its chat group is no longer open" };
+        }
       } catch (e) {
         const reason = e instanceof Error ? e.message : String(e);
         return { index, outcome: "skipped", reason: "its tab could not be opened: " + reason };
       }
-      setChatTitle(agentId, "Agent " + (index + 1) + ": " + (String(task).slice(0, 48) || "Task"));
-      if (agentAbortController.signal.aborted) {
+      if (agentAbortController.signal.aborted || chats.get(agentId) !== entry) {
         return { index, outcome: "skipped", reason: "the run was cancelled before its task started" };
       }
 
       taskStarted = true;
-      const outcome = await agentChat.runAgentTask({
-        task: String(task),
-        signal: agentAbortController.signal,
-      });
-
-      // Report before the auto-close check: disposing the panel must not look
-      // like the user stopping the run.
-      entry.agentRunning = false;
-      entry.cancelAgent = undefined;
-
-      /** @type {import("./agent-run").AgentTaskReport} */
-      let report;
+      const outcome = await agentChat.runAgentTask({ task, signal: agentAbortController.signal });
       if (agentAbortController.signal.aborted || outcome.aborted) {
-        report = {
-          index,
-          outcome: "stopped",
-          reason: stoppedBy || "the user stopped it",
-          text: outcome.text,
-        };
+        report = { index, outcome: "stopped", reason: stoppedBy || "the user stopped it", text: outcome.text };
       } else if (outcome.stopReason === "budget") {
         report = { index, outcome: "budget", reason: "it reached the context budget", text: outcome.text };
       } else if (!outcome.ok) {
@@ -354,50 +317,34 @@ function createChatManager(context) {
       } else {
         report = { index, outcome: "ok", text: extractFinalAgentResponse(agentChat, outcome.text) };
       }
-
-      // A stopped or failed run keeps its tab: the user may want to read it.
-      if (report.outcome === "ok" && Settings.getAutoCloseAgents() && entry.panelHost) {
-        entry.panelHost.panel.dispose();
-      }
-      return report;
     } catch (e) {
-      // runAgentTask is not supposed to throw; if it does, say so instead of
-      // reporting an empty success.
-      entry.agentRunning = false;
-      entry.cancelAgent = undefined;
       const message = e instanceof Error ? e.message : String(e);
-      if (agentAbortController.signal.aborted) {
-        return { index, outcome: "stopped", reason: stoppedBy || "the user stopped it" };
-      }
-      return { index, outcome: "error", reason: message };
+      report = agentAbortController.signal.aborted
+        ? { index, outcome: "stopped", reason: stoppedBy || "the user stopped it" }
+        : { index, outcome: "error", reason: message };
     } finally {
-      entry.agentRunning = false;
+      // The retained tab is an ordinary chat now, but keeps its parent and group.
       entry.cancelAgent = undefined;
-      entry.onAgentTabClosed = undefined;
       try {
         if (options.signal) options.signal.removeEventListener("abort", abortFromParent);
         unregister();
       } finally {
-        if (!taskStarted) {
-          // Failed/skipped setup must not leave a controller or reservation
-          // behind, even when no panel was attached to trigger closeChat.
-          if (entry.panelHost) entry.panelHost.panel.dispose();
-          chats.delete(agentId);
-          ownership.releaseAll(agentId);
-          try {
-            agentChat.dispose();
-          } catch (e) {
-            log.appendLine("Agent " + (index + 1) + ": dispose after setup failed: " + (e instanceof Error ? e.message : String(e)));
-          }
-        }
+        if (!taskStarted) await closeChat(agentId, undefined, false);
       }
     }
+
+    if (chats.get(agentId) === entry) {
+      entry.group.setAgentStatus(agentId, report.outcome);
+      // Failed, budget-limited and locally stopped runs keep their transcripts.
+      if (report.outcome === "ok" && Settings.getAutoCloseAgents()) void closeChat(agentId);
+    }
+    return report;
   }
 
   /**
    * Prefer the child transcript's final assistant message over the streamed
    * text: a provider that does not stream only produces the answer there.
-   * @param {import("./controller").ChatController} agentChat
+   * @param {ChatController} agentChat
    * @param {string} fallback
    * @returns {string}
    */
@@ -411,8 +358,8 @@ function createChatManager(context) {
    * @param {{ sessionId?: string, restoreCurrent?: boolean, persistCurrent?: boolean, isAgent?: boolean, modelId?: string, reasoningEffort?: string }} options
    * @returns {ChatController}
    */
-  function buildController(chatId, options) {
-    const controller = createChatController({
+  function createController(chatId, options) {
+    return createChatController({
       id: chatId,
       sessionId: options.sessionId,
       restoreCurrent: options.restoreCurrent,
@@ -448,7 +395,7 @@ function createChatManager(context) {
         runAgent: (agentOptions) => runVisibleAgents({ ...agentOptions, parentChatId: chatId }),
         abortOwnedAgents: () => cancelAgentsForParent(chatId),
         // An agent tab stopping itself must cancel the run the manager owns.
-        // Looked up lazily: this hook is created before `chats.set` below.
+        // Looked up lazily: the chat is registered after controller creation.
         onSelfStop: options.isAgent === true
           ? () => {
               const self = chats.get(chatId);
@@ -461,9 +408,20 @@ function createChatManager(context) {
         }),
       },
     });
-    chats.set(chatId, { controller, panelHost: null });
+  }
+
+  /**
+   * Register the root and create its view-independent group.
+   * @param {string} chatId
+   * @param {Parameters<typeof createController>[1]} options
+   * @returns {OpenChat}
+   */
+  function createRootChat(chatId, options) {
+    const controller = createController(chatId, options);
+    const root = { controller, group: createChatGroup(controller), rootChatId: chatId, panelHost: null };
+    chats.set(chatId, root);
     refreshAgentCapacity();
-    return controller;
+    return root;
   }
 
   /**
@@ -499,12 +457,14 @@ function createChatManager(context) {
    * @returns {ChatController}
    */
   function getSidebarChat() {
-    if (sidebarChatId) {
-      const existing = chats.get(sidebarChatId);
-      if (existing) return existing.controller;
+    return getSidebarRoot().controller;
+  }
+
+  function getSidebarRoot() {
+    if (!sidebarRoot) {
+      sidebarRoot = createRootChat(SIDEBAR_CHAT_ID, { restoreCurrent: true, persistCurrent: true });
     }
-    sidebarChatId = SIDEBAR_CHAT_ID;
-    return buildController(SIDEBAR_CHAT_ID, { restoreCurrent: true, persistCurrent: true });
+    return sidebarRoot;
   }
 
   /**
@@ -512,7 +472,7 @@ function createChatManager(context) {
    * @returns {vscode.WebviewViewProvider}
    */
   function registerSidebar() {
-    return createSidebarViewHost(context, getSidebarChat).provider;
+    return createSidebarViewHost(context, () => getSidebarRoot().group).provider;
   }
 
   // ── editor tabs ──
@@ -527,8 +487,8 @@ function createChatManager(context) {
    * @returns {string}
    */
   function newChatId() {
-    let chatId = "tab-" + nextPanelNumber++;
-    while (chats.has(chatId)) chatId = "tab-" + nextPanelNumber++;
+    let chatId = "tab-" + nextChatNumber++;
+    while (chats.has(chatId)) chatId = "tab-" + nextChatNumber++;
     return chatId;
   }
 
@@ -568,11 +528,10 @@ function createChatManager(context) {
     }
     const { sessionId } = decodePanelState(state);
     const chatId = newChatId();
-    const controller = buildController(chatId, { sessionId: restorableSessionId(sessionId) || undefined });
-    const host = attachEditorChatPanel(context, panel, controller, closeChat);
-    const open = chats.get(chatId);
-    if (open) open.panelHost = host;
-    setChatTitle(chatId, controller.getTitle());
+    const root = createRootChat(chatId, { sessionId: restorableSessionId(sessionId) || undefined });
+    // Only the root session is restored; agent membership is not serialized.
+    root.panelHost = attachEditorChatPanel(context, panel, root.controller, root.group, closeChat);
+    setChatTitle(chatId, root.controller.getTitle());
   }
 
   /**
@@ -617,12 +576,11 @@ function createChatManager(context) {
     // Build the chat without a session, then open the requested one through the
     // controller so the panel shows it immediately and a session that vanished
     // between the check above and here cannot leave a half-initialised tab.
-    const controller = buildController(chatId, {});
-    const host = createEditorChatPanel(context, controller, closeChat);
-    const open = chats.get(chatId);
-    if (open) open.panelHost = host;
-    // The panel follows the controller's title changes; set the initial title
-    // now so the tab is labelled before the first save.
+    const root = createRootChat(chatId, {});
+    const { controller, group } = root;
+    const host = createEditorChatPanel(context, controller, group, closeChat);
+    root.panelHost = host;
+    // The panel follows only the root's title; agents keep their roster labels.
     setChatTitle(chatId, controller.getTitle());
     if (sessionId && !controller.openSession(sessionId)) {
       void vscode.window.showWarningMessage("CCE: That session is no longer available.");
@@ -638,49 +596,70 @@ function createChatManager(context) {
   function revealChat(chatId) {
     const chat = chats.get(chatId);
     if (!chat) return;
-    if (chat.panelHost) {
-      chat.panelHost.reveal();
-      return;
-    }
-    if (chatId === sidebarChatId) {
-      void vscode.commands.executeCommand("cce.chatView.focus");
-    }
+    const root = chats.get(chat.rootChatId);
+    if (!root) return;
+    // Selection can wait for the group's next webview handshake, including
+    // when focusing the sidebar is what creates that webview.
+    chat.group.selectChat(chatId);
+    if (root.panelHost) root.panelHost.reveal();
+    else if (chat.rootChatId === SIDEBAR_CHAT_ID) void vscode.commands.executeCommand("cce.chatView.focus");
   }
 
   /**
-   * Tear down a closed editor tab: abort the request, deny approvals, save the
-   * transcript and release the session so it can be reopened elsewhere.
+   * Close a pane and all its descendants, not the other members of its group.
    * @param {string} chatId
+   * @param {string} [reason]
+   * @param {boolean} [save]
    * @returns {Promise<void>}
    */
-  async function closeChat(chatId) {
+  async function closeChat(chatId, reason = "the user closed its tab", save = true) {
     const chat = chats.get(chatId);
     if (!chat) return;
-    try {
-      // Closing a tab that is running an agent job must stop that job: a child
-      // that keeps unwinding would report its truncated work as a result.
-      if (chat.onAgentTabClosed) chat.onAgentTabClosed();
-      chat.controller.abortAll();
-      await chat.controller.saveSession();
-    } catch (e) {
-      log.appendLine("Chat " + chatId + ": close failed: " + (e instanceof Error ? e.message : String(e)));
-    } finally {
-      chat.controller.dispose();
-      // Belt and braces: dispose() releases the session the chat is showing,
-      // but a chat that switched sessions must free every session it took.
-      ownership.releaseAll(chatId);
-      chats.delete(chatId);
-      broadcastSessions();
+    const subtree = new Map([[chatId, chat]]);
+    // Parents are inserted before their children, even for a retained agent
+    // that spawns a new run after its own task has settled.
+    for (const [id, member] of chats) {
+      if (member.parentChatId && subtree.has(member.parentChatId)) subtree.set(id, member);
     }
+
+    // Remove the whole subtree synchronously before posting the roster,
+    // invoking cancellation callbacks, or awaiting saves. Reentrant closes
+    // are no-ops and none of these chats can start work while closing.
+    for (const id of subtree.keys()) chats.delete(id);
+    for (const [id, member] of subtree) {
+      if (member.parentChatId) member.group.removeChat(id);
+      else member.controller.detach();
+    }
+
+    await Promise.all(Array.from(subtree, async ([id, member]) => {
+      try {
+        if (member.cancelAgent) member.cancelAgent({ closeTab: false, reason: id === chatId ? reason : "its parent chat closed" });
+        else member.controller.abortAll();
+        if (save) await member.controller.saveSession();
+      } catch (e) {
+        log.appendLine("Chat " + id + ": close failed: " + (e instanceof Error ? e.message : String(e)));
+      } finally {
+        try {
+          member.controller.dispose();
+        } catch (e) {
+          log.appendLine("Chat " + id + ": dispose failed: " + (e instanceof Error ? e.message : String(e)));
+        } finally {
+          // Keep the session reserved through its last save, then release all
+          // ownership even if disposal itself fails.
+          ownership.releaseAll(id);
+          broadcastSessions();
+        }
+      }
+    }));
   }
 
   /**
-   * Shut every chat down, persisting first. Called on deactivate, where a
-   * message the user just sent (or an assistant reply that landed a moment
-   * ago) would otherwise be lost because aborts unwind without saving.
-   * @returns {Promise<void>}
+   * Stop accepting new work and close every group. Do not dispose the root
+   * editor panels here: VS Code can restore them after a window reload.
+   * @param {boolean} save
    */
-  async function shutdown() {
+  function closeAllChats(save) {
+    disposed = true;
     if (unregisterSettingsListener) {
       unregisterSettingsListener();
       unregisterSettingsListener = null;
@@ -689,36 +668,21 @@ function createChatManager(context) {
       unregisterSessionsListener();
       unregisterSessionsListener = null;
     }
+    const closures = [];
     for (const [chatId, chat] of chats) {
-      try {
-        chat.controller.abortAll();
-        // `disposed` is not set yet: a controller refuses to save once it has
-        // been disposed, and this is the last chance to persist the chat.
-        await chat.controller.saveSession();
-      } catch (e) {
-        log.appendLine("Chat " + chatId + ": shutdown save failed: " + (e instanceof Error ? e.message : String(e)));
-      }
-      chat.controller.dispose();
+      if (chat.rootChatId === chatId) closures.push(closeChat(chatId, "the extension shut down", save));
     }
-    disposed = true;
-    chats.clear();
-    ownership.clear();
+    return Promise.all(closures);
+  }
+
+  /** Save every open chat before disposing its controller on deactivate. */
+  async function shutdown() {
+    await closeAllChats(true);
   }
 
   /** Abort everything without waiting (dispose paths that cannot be async). */
   function dispose() {
-    disposed = true;
-    if (unregisterSettingsListener) {
-      unregisterSettingsListener();
-      unregisterSettingsListener = null;
-    }
-    if (unregisterSessionsListener) {
-      unregisterSessionsListener();
-      unregisterSessionsListener = null;
-    }
-    for (const { controller } of chats.values()) controller.dispose();
-    chats.clear();
-    ownership.clear();
+    void closeAllChats(false);
   }
 
   return {

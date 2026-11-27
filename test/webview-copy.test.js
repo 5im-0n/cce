@@ -118,6 +118,9 @@ function setup() {
   messages.clientHeight = 200;
   const sandbox = {
     messagesEl: messages,
+    root: { hidden: false },
+    ui: () => status,
+    listeners: new AbortController(),
     document: {
       activeElement: null,
       createElement: tag => node(tag),
@@ -135,7 +138,7 @@ function setup() {
     setTimeout: fn => { timers.set(++timerId, fn); return timerId; },
     clearTimeout: id => { timers.delete(id); },
     renderMD: text => "rendered:" + text,
-    vscode: { postMessage: message => posted.push(message) },
+    send: message => posted.push(message),
   };
   vm.createContext(sandbox);
   vm.runInContext(helpers + closeStream + addMsgSource, sandbox);

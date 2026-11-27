@@ -100,6 +100,7 @@ function setup(options) {
     [file("src/chat/approvals.js")]: {
       createApprovalGate: () => ({
         request: async () => ({ decision: options.decision || "allow", mode: "auto" }),
+        replayPending: () => {},
         handleResponse: () => {},
         rejectAll: () => {},
         resetSession: () => {},

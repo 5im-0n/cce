@@ -3,6 +3,7 @@ const assert = require("node:assert/strict");
 const path = require("node:path");
 const Module = require("node:module");
 const { truncateToolResult } = require("../src/context/guard");
+const { APPROVAL_TIMEOUT_MS } = require("../src/tools/approval");
 
 /**
  * What a chat tells the host when a turn ends.
@@ -136,6 +137,7 @@ function setup(options = {}) {
     [file("src/chat/approvals.js")]: {
       createApprovalGate: () => ({
         request: async () => ({ decision: "allow", mode: "auto" }),
+        replayPending: () => {},
         handleResponse: () => {},
         rejectAll: () => {},
         resetSession: () => {},
@@ -316,8 +318,58 @@ for (const approveFirst of [false, true]) {
     assert.deepEqual(executed, []);
     assert.equal(calls, 1);
     assert.equal(posted.filter((m) => m.type === "approvalRequest").length, 1);
+    assert.deepEqual(posted.filter((m) => m.type === "approvalResolved"), [
+      approveFirst
+        ? { type: "approvalResolved", approvalId: card.approvalId }
+        : { type: "approvalResolved", approvalId: card.approvalId, reason: "Request cancelled" },
+    ]);
+    const beforeReplay = posted.length;
+    controller.handleMessage({ type: "requestState" });
+    assert.equal(posted.slice(beforeReplay).some((m) => m.type === "approvalRequest"), false);
   });
 }
+
+test("requestState replays a pending approval after history without extending its timeout", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let calls = 0;
+  const executed = [];
+  const { controller, posted } = setup({
+    realApprovals: true,
+    chat: async () => ++calls === 1
+      ? { text: "", toolCalls: [toolCall("write_file")] }
+      : { text: "done" },
+    executeToolCall: async (name) => { executed.push(name); return "written"; },
+  });
+  t.after(() => controller.dispose());
+  const run = controller.runAgentTask({ task: "work" });
+  await settle();
+  const card = posted.find((m) => m.type === "approvalRequest");
+  assert.ok(card);
+
+  t.mock.timers.tick(APPROVAL_TIMEOUT_MS - 1);
+  const replayed = [];
+  controller.detach();
+  controller.attach((msg) => replayed.push(msg));
+  replayed.length = 0;
+  controller.handleMessage({ type: "requestState" });
+  assert.deepEqual(
+    replayed.filter((m) => m.type === "historyRestored" || m.type === "approvalRequest").map((m) => m.type),
+    ["historyRestored", "approvalRequest"]
+  );
+  assert.deepEqual(replayed.find((m) => m.type === "approvalRequest"), card);
+  assert.equal(replayed.some((m) => m.type === "approvalResolved"), false);
+
+  t.mock.timers.tick(1);
+  const resolved = { type: "approvalResolved", approvalId: card.approvalId, reason: "Approval request timed out" };
+  assert.deepEqual(replayed.filter((m) => m.type === "approvalResolved"), [resolved]);
+  controller.handleMessage({ type: "approvalResponse", approvalId: card.approvalId, decision: "allow" });
+  assert.equal((await run).ok, true);
+  assert.deepEqual(executed, [], "the late approval cannot run the timed-out tool");
+  assert.deepEqual(replayed.filter((m) => m.type === "approvalResolved"), [resolved]);
+  replayed.length = 0;
+  controller.handleMessage({ type: "requestState" });
+  assert.equal(replayed.some((m) => m.type === "approvalRequest"), false);
+});
 
 test("an already cancelled external signal returns aborted without starting work", async () => {
   let calls = 0;

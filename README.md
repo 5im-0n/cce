@@ -168,12 +168,13 @@ Add Model Context Protocol servers via **Settings → MCP**. Each server needs a
 More than one conversation can run at the same time. The sidebar chat is the default; open additional ones in editor tabs with **CCE: New Chat Tab** (the `+` button in the chat header, the `↗` button next to any session, or the command palette). Drag the tabs wherever you like — one tab on the login flow, another on a report.
 
 - Each chat has **its own conversation, session, model, reasoning effort, Stop button and approval cards** — answering an approval in one tab can never release a tool call in another.
-- **Sub-agent tabs have their own Stop button.** Stopping an agent in its own tab cancels that run only: the tab stays open with the work it did so far (so you can read it), and the parent model is told the work was stopped rather than failed, so it reports the partial result instead of retrying. Closing an agent tab mid-run does the same thing. Stopping the *parent* chat stops every agent it spawned and closes their tabs.
+- **Sub-agents open as CCE tabs above the parent chat**, in the same sidebar view or editor panel. The bar appears only when there are agents, and a warning badge tells you which tab needs approval. Switching tabs leaves the other chats running and preserves their drafts and scroll positions.
+- **Each agent tab has its own Stop button.** Stop cancels only that agent and keeps its partial transcript visible. Closing its tab also cancels it. Stopping the *parent* chat stops the agents it is waiting for and closes their tabs; closing the parent editor panel closes the whole group.
 - **Every agent reports how it ended.** The parent model sees per-agent results, and a run where some agents failed, were stopped, or never started (because the simultaneous-agent limit was reached) opens with one line saying which and why — so an interrupted agent is never mistaken for one that answered.
 - Agent tabs are ordinary chats: once a run ends, the tab behaves exactly like one you opened yourself (including its own session in the session list). Turn on **Settings → Tools → Automatically close agent tabs when they finish** if you would rather not keep them.
 - A session is shown by **one chat at a time**. Opening a session that another tab already has reveals that tab instead of forking the transcript; the session list marks such sessions.
 - **Closing a tab aborts its in-flight request**, denies pending approvals and saves the transcript. The session can then be reopened anywhere.
-- **Tabs survive a window reload**: each tab remembers the session it was showing and comes back on the same conversation. A tab whose session was deleted returns as a fresh chat rather than disappearing.
+- **Main editor chats survive a window reload.** Each editor panel restores its main session (or opens a fresh chat if that session was deleted). Agent tabs aren't restored, but saved agent conversations are still available in Sessions.
 - Chats share the workspace, so they can touch the same files. When another chat is modifying the same file (or running a command) at the moment you are asked to approve a tool, the approval card **warns you** — nothing is blocked, you decide. Context comes from the editor, though: `get_selection` reads the *active* editor, whichever chat asked.
 - Model and reasoning effort are remembered per session: reopen a session and it comes back with the model you were using. Picking a model in any chat also updates the default for new chats.
 
@@ -183,6 +184,8 @@ More than one conversation can run at the same time. The sidebar chat is the def
 |---|---|
 | **Enter** | Send message |
 | **Shift+Enter** | Newline in input |
+| **← / →** | Switch chats when the CCE tab bar has focus |
+| **Delete** | Close the focused agent tab |
 
 ## Security
 

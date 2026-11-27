@@ -740,6 +740,10 @@ function createChatController(options) {
         signal.throwIfAborted();
       } else {
         conversation.push({ role: "user", content: text, images: images || [], id: messageId });
+        // The host starts this turn, so the webview hasn't rendered its prompt.
+        if (agentRun && messageId === "agent-progress") {
+          post({ type: "userMessage", messageId, text });
+        }
         ensureSession();
       }
 
@@ -1370,11 +1374,17 @@ function createChatController(options) {
    * Validate a webview copy request and acknowledge only after VS Code writes
    * the clipboard. Never echo clipboard text or raw platform errors to the UI.
    * @param {{ requestId?: unknown, text?: unknown }} msg
-   * @param {vscode.Webview} webview The originating webview.
+   * @param {Pick<vscode.Webview, "postMessage">} webview The originating webview's reply target.
    * @returns {Promise<void>}
    */
   function handleCopyText(msg, webview) {
-    return copyText(msg, webview, (text) => vscode.env.clipboard.writeText(text), log);
+    // VS Code returns Thenables; the clipboard helper takes Promises.
+    return copyText(
+      msg,
+      { postMessage: (reply) => Promise.resolve(webview.postMessage(reply)) },
+      (text) => Promise.resolve(vscode.env.clipboard.writeText(text)),
+      log
+    );
   }
 
   // ── message routing ──
@@ -1385,7 +1395,7 @@ function createChatController(options) {
    * manager through `hooks.onMessage`.
    *
    * @param {Record<string, any>} msg
-   * @param {vscode.Webview} [webview] - only needed by `copyText`.
+   * @param {Pick<vscode.Webview, "postMessage">} [webview] - only needed by `copyText`.
    * @returns {void}
    */
   function handleMessage(msg, webview) {
@@ -1406,7 +1416,8 @@ function createChatController(options) {
         if (currentSession) {
           post({ type: "sessionSwitched", sessionId: currentSession });
         }
-        post({ type: "historyRestored", messages: toDisplayTranscript(conversation) });
+        postHistory();
+        approvals.replayPending();
         if (hooks.getAgentCapacity) post({ type: "agentCapacityChanged", capacity: hooks.getAgentCapacity() });
         postBusy(abortController !== null);
         break;
