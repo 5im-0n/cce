@@ -21,6 +21,8 @@ class ModelConfigPanel {
   /** @type {Set<() => void>} */
   static _listeners = new Set();
 
+  static _modelChanges = Promise.resolve();
+
   /**
    * Register a callback invoked after models are saved/deleted. Listeners are
    * kept across panel open/close, so they must be safe to call at any time.
@@ -115,16 +117,19 @@ class ModelConfigPanel {
     panel.webview.onDidReceiveMessage(async (msg) => {
       switch (msg.type) {
         case "addModel":
-          await ModelConfigPanel._addModel(msg.config);
+          await ModelConfigPanel._queueModelChange(() => ModelConfigPanel._addModel(msg.config));
           break;
         case "updateModel":
-          await ModelConfigPanel._updateModel(msg.configId, msg.config);
+          await ModelConfigPanel._queueModelChange(() => ModelConfigPanel._updateModel(msg.configId, msg.config));
+          break;
+        case "cloneModel":
+          await ModelConfigPanel._queueModelChange(() => ModelConfigPanel._cloneModel(msg.configId));
           break;
         case "deleteModel":
-          await ModelConfigPanel._deleteModel(msg.configId);
+          await ModelConfigPanel._queueModelChange(() => ModelConfigPanel._deleteModel(msg.configId));
           break;
         case "moveModel":
-          await ModelConfigPanel._moveModel(msg.configId, msg.direction);
+          await ModelConfigPanel._queueModelChange(() => ModelConfigPanel._moveModel(msg.configId, msg.direction));
           break;
         case "saveSystemPrompt":
           await Settings.setSystemPrompt(msg.prompt);
@@ -198,6 +203,16 @@ class ModelConfigPanel {
   }
 
   // ── private ──────────────────────────────────────────────
+
+  /**
+   * Serialize model changes so asynchronous secret storage can't overwrite another change.
+   * @param {() => Promise<void>} change
+   */
+  static _queueModelChange(change) {
+    const pending = ModelConfigPanel._modelChanges.then(change);
+    ModelConfigPanel._modelChanges = pending.catch(() => {});
+    return pending;
+  }
 
   /**
    * Send settings using the existing protocol, optionally acknowledging a model save.
@@ -293,6 +308,55 @@ class ModelConfigPanel {
     } catch (err) {
       ModelConfigPanel._postData({ error: err instanceof Error ? err.message : String(err) });
     }
+  }
+
+  /** @param {string} configId */
+  static async _cloneModel(configId) {
+    const models = Settings.getModels();
+    const index = models.findIndex((model) => model.id === configId);
+    if (index === -1) {
+      vscode.window.showErrorMessage("CCE: Cannot clone a model that no longer exists.");
+      return;
+    }
+
+    const source = models[index];
+    const id = ModelConfigPanel._uuid();
+    const names = new Set(models.map((model) => model.name));
+    let name = `${source.name} (copy)`;
+    for (let n = 2; names.has(name); n++) {
+      name = `${source.name} (copy ${n})`;
+    }
+
+    let copiedKey = false;
+    try {
+      /** @type {import('./Settings').ModelConfig} */
+      const clone = { id, name, provider: source.provider, modelId: source.modelId, endpoint: source.endpoint };
+      if (source.requestParameters !== undefined) {
+        clone.requestParameters = parseRequestParameters(source.requestParameters);
+      }
+      const apiKey = await Settings.getApiKey(configId);
+      if (apiKey) {
+        await Settings.setApiKey(id, apiKey);
+        copiedKey = true;
+      }
+      const next = [...models];
+      next.splice(index + 1, 0, clone);
+      await Settings.setModels(next);
+    } catch {
+      if (copiedKey) {
+        try {
+          await Settings.setApiKey(id, "");
+        } catch {
+          log().appendLine("Could not remove the API key for an unsaved model clone.");
+        }
+      }
+      vscode.window.showErrorMessage("CCE: Could not clone the model.");
+      return;
+    }
+
+    // Refresh only the model list so cloning never resets an open editor.
+    ModelConfigPanel._panel?.webview.postMessage({ type: "modelsChanged", models: Settings.getModels() });
+    ModelConfigPanel._notifyChanged();
   }
 
   /** @param {string} configId */

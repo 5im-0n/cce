@@ -2,8 +2,12 @@ const Module = require("node:module");
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const originalLoad = Module._load;
+const errors = [];
 Module._load = function (request, parent, isMain) {
-  if (request === "vscode") return { workspace: {}, window: { createOutputChannel: () => ({ appendLine() {} }) } };
+  if (request === "vscode") return { workspace: {}, window: {
+    createOutputChannel: () => ({ appendLine() {} }),
+    showErrorMessage: (message) => { errors.push(message); },
+  } };
   if (request === "../mcp/processManager") return { getRunningIds: () => [], isRunning: () => false };
   return originalLoad(request, parent, isMain);
 };
@@ -110,4 +114,72 @@ test("editing a missing model reports an error so the editor does not stay pendi
   const storage = setup(t);
   await ModelConfigPanel._updateModel("missing", { name: "New" });
   assert.match(storage.posted.find(message => message.type === "dataLoaded").modelSave.error, /no longer exists/);
+});
+
+test("cloning saves an independent copy next to the source and refreshes only the model list", async (t) => {
+  const original = { ...config, id: "one", requestParameters: parameters };
+  const other = { ...config, id: "two", name: "Other" };
+  const storage = setup(t, [original, other]);
+  await Settings.setApiKey(original.id, "original-secret");
+  await Settings.setDefaultModel(original.id);
+
+  await ModelConfigPanel._cloneModel(original.id);
+
+  const models = Settings.getModels();
+  assert.equal(models.length, 3);
+  const [, clone] = models;
+  assert.ok(clone.id);
+  assert.notEqual(clone.id, original.id);
+  assert.notEqual(clone.id, other.id);
+  assert.deepEqual(models, [original, { ...original, id: clone.id, name: "Router (copy)" }, other]);
+  assert.equal(Settings.getDefaultModel(), original.id);
+  assert.equal(await Settings.getApiKey(clone.id), "original-secret");
+  assert.deepEqual(storage.posted, [{ type: "modelsChanged", models }]);
+  assert.equal(JSON.stringify(storage.posted).includes("original-secret"), false);
+  assert.equal(storage.changes(), 1);
+
+  await ModelConfigPanel._updateModel(clone.id, { apiKey: "clone-secret", requestParameters: { temperature: 0.5 } });
+  assert.deepEqual(Settings.getModels()[0], original);
+  assert.equal(await Settings.getApiKey(original.id), "original-secret");
+});
+
+test("rapid clones of a model without an API key get distinct names and IDs", async (t) => {
+  const original = { ...config, id: "one" };
+  const storage = setup(t, [original]);
+  await Promise.all([
+    ModelConfigPanel._queueModelChange(() => ModelConfigPanel._cloneModel(original.id)),
+    ModelConfigPanel._queueModelChange(() => ModelConfigPanel._cloneModel(original.id)),
+  ]);
+
+  const models = Settings.getModels();
+  assert.deepEqual(models.map(model => model.name), ["Router", "Router (copy 2)", "Router (copy)"]);
+  assert.equal(new Set(models.map(model => model.id)).size, 3);
+  assert.ok(models.every(model => !Object.hasOwn(model, "requestParameters")));
+  assert.equal(storage.secrets.size, 0);
+  assert.equal(storage.changes(), 2);
+});
+
+test("cloning a missing model leaves settings unchanged", async (t) => {
+  const storage = setup(t);
+  await ModelConfigPanel._cloneModel("missing");
+  assert.match(errors.at(-1), /no longer exists/);
+  assert.deepEqual(Settings.getModels(), []);
+  assert.equal(storage.secrets.size, 0);
+  assert.equal(storage.posted.length, 0);
+  assert.equal(storage.changes(), 0);
+});
+
+test("a failed clone save removes the copied key and leaves the original intact", async (t) => {
+  const original = { ...config, id: "one" };
+  const storage = setup(t, [original]);
+  await Settings.setApiKey(original.id, "original-secret");
+  t.mock.method(Settings, "setModels", async () => { throw new Error("Storage unavailable"); });
+
+  await ModelConfigPanel._cloneModel(original.id);
+
+  assert.match(errors.at(-1), /Could not clone/);
+  assert.deepEqual(Settings.getModels(), [original]);
+  assert.deepEqual([...storage.secrets.values()], ["original-secret"]);
+  assert.equal(storage.posted.length, 0);
+  assert.equal(storage.changes(), 0);
 });
