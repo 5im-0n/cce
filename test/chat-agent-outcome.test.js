@@ -78,9 +78,8 @@ function setup(options = {}) {
     [file("src/config/Settings.js")]: {
       getModels: () => [MODEL],
       getDefaultModel: () => MODEL.id,
-      getReasoningEffort: () => "medium",
+      getReasoningDefaults: () => ({ levels: ["medium"], defaultEffort: "medium" }),
       setDefaultModel: () => {},
-      setReasoningEffort: () => {},
       getApiKey: async () => "key",
       getSystemPrompt: () => "",
       getUseAgentsMd: () => false,

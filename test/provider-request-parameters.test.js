@@ -47,6 +47,14 @@ test("Chat Completions passes OpenRouter parameters and explicit thinking with r
   assert.equal(parameters.reasoning.effort, "xHigh");
 });
 
+test("Responses sends a custom chat dropdown effort unchanged", async (t) => {
+  const requests = captureRequests(t);
+  await openai.chat(messages, "model", "https://api.example.com/v1", "", () => {},
+    undefined, undefined, undefined, "xxxHigh");
+  assert.match(requests[0].url, /\/responses$/);
+  assert.deepEqual(requests[0].body.reasoning, { effort: "xxxHigh", summary: "auto" });
+});
+
 test("Responses overrides generated effort unchanged and preserves summary and converted tools", async (t) => {
   const requests = captureRequests(t, [{ type: "response.output_text.delta", delta: "Hello" }]);
   const parameters = { reasoning: { effort: "xHigh" }, max_output_tokens: 5000 };

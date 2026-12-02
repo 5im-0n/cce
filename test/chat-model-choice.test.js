@@ -2,6 +2,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const path = require("node:path");
 const Module = require("node:module");
+const { getBuiltinReasoningDefaults } = require("../src/config/reasoning");
 
 /**
  * Model and reasoning effort are remembered per chat (per session), while a
@@ -51,7 +52,8 @@ test.after(() => {
  * @param {string} [options.defaultModel] - Persisted global default model.
  * @param {string} [options.defaultEffort] - Persisted global reasoning effort.
  * @param {Array<any>} [options.models] - Configured models.
- * @param {{ sessionId?: string, restoreCurrent?: boolean, persistCurrent?: boolean }} [options.open]
+ * @param {import('../src/config/reasoning').ReasoningConfig} [options.reasoningDefaults]
+ * @param {{ sessionId?: string, restoreCurrent?: boolean, persistCurrent?: boolean, modelId?: string, reasoningEffort?: string }} [options.open]
  * @returns {{ controller: any, posted: Array<any>, writes: Array<any> }}
  */
 function setup(options = {}) {
@@ -65,9 +67,8 @@ function setup(options = {}) {
     [file("src/config/Settings.js")]: {
       getModels: () => models,
       getDefaultModel: () => (options.defaultModel !== undefined ? options.defaultModel : models[0].id),
-      getReasoningEffort: () => (options.defaultEffort !== undefined ? options.defaultEffort : "medium"),
+      getReasoningDefaults: () => options.reasoningDefaults || getBuiltinReasoningDefaults(options.defaultEffort),
       setDefaultModel: () => {},
-      setReasoningEffort: () => {},
       getApiKey: async () => "key",
       getSystemPrompt: () => "",
       getUseAgentsMd: () => false,
@@ -225,4 +226,54 @@ test("picking a model in one chat persists only that chat's session", async () =
   assert.equal(sessions.find((s) => s.id === "s2").modelId, "m-three");
   // The other chat is not dragged along by the choice.
   assert.equal(first.controller.getModelId(), "m-one");
+});
+
+const CUSTOM = { levels: ["off", "xxxHigh", "low"], defaultEffort: "off" };
+const CUSTOM_MODELS = [MODELS[0], { ...MODELS[1], reasoning: CUSTOM }, { ...MODELS[2], provider: "anthropic" }];
+
+test("the chat lists only the active model's custom levels and validates selections", () => {
+  const { controller, posted } = setup({ models: CUSTOM_MODELS, defaultModel: "m-two" });
+  assert.deepEqual(lastModelsMessage(posted).reasoning, CUSTOM);
+  assert.equal(controller.getReasoningEffort(), "off");
+  controller.handleMessage({ type: "setReasoningEffort", modelId: "m-two", effort: "xxxhigh" });
+  assert.equal(controller.getReasoningEffort(), "off");
+  controller.handleMessage({ type: "setReasoningEffort", modelId: "m-two", effort: "xxxHigh" });
+  assert.equal(lastModelsMessage(posted).reasoningOverride, "xxxHigh");
+  controller.handleMessage({ type: "setModel", modelId: "m-one" });
+  assert.equal(lastModelsMessage(posted).reasoningOverride, "");
+  assert.equal(controller.getReasoningEffort(), "medium");
+  controller.handleMessage({ type: "setReasoningEffort", modelId: "m-two", effort: "off" });
+  assert.equal(controller.getReasoningEffort(), "medium", "ignore a stale dropdown message");
+  controller.handleMessage({ type: "setModel", modelId: "m-three" });
+  assert.equal(lastModelsMessage(posted).reasoning, null);
+});
+
+test("an exact custom override is restored, and Use default clears it for this session", async () => {
+  const session = { id: "s1", messages: [{ role: "user", content: "Hi" }], modelId: "m-two", reasoningEffort: "xxxHigh" };
+  const options = { sessions: [session], models: CUSTOM_MODELS, open: { sessionId: "s1" } };
+  const { controller, posted } = setup(options);
+  assert.equal(lastModelsMessage(posted).reasoningOverride, "xxxHigh");
+  controller.handleMessage({ type: "setReasoningEffort", modelId: "m-two", effort: "" });
+  await controller.saveSession();
+  assert.equal(session.reasoningEffort, undefined);
+  assert.equal(lastModelsMessage(posted).reasoningEffort, "off");
+  const restored = setup(options);
+  assert.equal(restored.controller.getReasoningEffort(), "off");
+  assert.equal(lastModelsMessage(restored.posted).reasoningOverride, "");
+});
+
+test("a chat following defaults sees shared updates without affecting explicit overrides", () => {
+  const reasoningDefaults = { levels: ["xxxHigh", "off"], defaultEffort: "off" };
+  const { controller, posted } = setup({ reasoningDefaults });
+  assert.equal(controller.getReasoningEffort(), "off");
+  reasoningDefaults.defaultEffort = "xxxHigh";
+  controller.postModels();
+  assert.equal(lastModelsMessage(posted).reasoningEffort, "xxxHigh");
+  controller.handleMessage({ type: "setReasoningEffort", effort: "off" });
+  assert.equal(controller.getReasoningEffort(), "off");
+  assert.equal(lastModelsMessage(posted).reasoningOverride, "off");
+  reasoningDefaults.levels = ["xxxHigh"];
+  controller.postModels();
+  assert.equal(lastModelsMessage(posted).reasoningEffort, "xxxHigh");
+  assert.equal(lastModelsMessage(posted).reasoningOverride, "");
 });

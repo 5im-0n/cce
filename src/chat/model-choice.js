@@ -8,8 +8,7 @@
  * unit-testable.
  */
 
-/** Reasoning efforts accepted by the providers, lowest effort first. */
-const REASONING_EFFORTS = ["off", "low", "medium", "high", "max"];
+const { parseReasoningConfig } = require("../config/reasoning");
 
 /**
  * @typedef {Object} ModelIdentity
@@ -36,17 +35,36 @@ function resolveModelId(models, sessionModelId, defaultModelId) {
   return list[0].id;
 }
 
+/** @typedef {import('../config/reasoning').ReasoningConfig} ReasoningConfig */
+
 /**
- * Pick the reasoning effort a chat should use.
- *
- * @param {string} [sessionEffort] - Effort stored on the chat's session.
- * @param {string} [defaultEffort] - Persisted global default.
- * @returns {string} One of REASONING_EFFORTS; "medium" when neither is valid.
+ * Choose the active model's list, or use the shared one. Only OpenAI-compatible
+ * models use the chat reasoning selector.
+ * @param {import('../config/Settings').ModelConfig | undefined} model
+ * @param {ReasoningConfig} shared
+ * @returns {ReasoningConfig | null}
  */
-function resolveEffort(sessionEffort, defaultEffort) {
-  if (sessionEffort && REASONING_EFFORTS.includes(sessionEffort)) return sessionEffort;
-  if (defaultEffort && REASONING_EFFORTS.includes(defaultEffort)) return defaultEffort;
-  return "medium";
+function getModelReasoning(model, shared) {
+  if (!model || model.provider !== "openai") return null;
+  if (model.reasoning) {
+    try {
+      return parseReasoningConfig(model.reasoning);
+    } catch {
+      // An invalid stored model override can still inherit the shared defaults.
+    }
+  }
+  return shared;
 }
 
-module.exports = { resolveModelId, resolveEffort, REASONING_EFFORTS };
+/**
+ * Use the chat override if the active model supports it, otherwise use its default.
+ * @param {ReasoningConfig | null} config
+ * @param {string} [sessionEffort]
+ * @returns {{ effort: string, override: string }} Empty override means use default.
+ */
+function resolveEffort(config, sessionEffort) {
+  const override = sessionEffort && config?.levels.includes(sessionEffort) ? sessionEffort : "";
+  return { effort: override || config?.defaultEffort || "off", override };
+}
+
+module.exports = { resolveModelId, getModelReasoning, resolveEffort };

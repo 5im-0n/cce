@@ -1,5 +1,6 @@
 const vscode = require("vscode");
 const sessionStore = require("./sessionStore");
+const { getBuiltinReasoningDefaults, parseReasoningConfig } = require("./reasoning");
 
 /**
  * Persistent config backed by VSCode globalState (model definitions, tools, etc.)
@@ -22,6 +23,7 @@ const CONTEXT_KEY = "cce.contextFlags";
 const SESSIONS_KEY = "cce.sessions";
 const CURRENT_SESSION_KEY = "cce.currentSessionId";
 const SESSIONS_MAX_AGE_KEY = "cce.sessionsMaxAge";
+const REASONING_DEFAULTS_KEY = "cce.reasoningDefaults";
 const REASONING_EFFORT_KEY = "cce.reasoningEffort";
 const MCP_KEY = "cce.mcpServers";
 const API_KEY_PREFIX = "cce.apiKey.";
@@ -112,6 +114,7 @@ async function setApiKey(configId, key) {
  * @property {string} modelId   - Actual model identifier (e.g. "gpt-4o")
  * @property {string} endpoint  - API base URL
  * @property {Record<string, any>} [requestParameters] - Per-model JSON request-body overrides.
+ * @property {import('./reasoning').ReasoningConfig} [reasoning] - Overrides the global reasoning defaults when present.
  */
 
 /**
@@ -395,7 +398,7 @@ async function deleteExpiredSessions() {
  * @property {number} [summaryTurns] - Number of user turns covered by the summary
  * @property {number} [summaryCoversUpTo] - Number of leading conversation messages covered by the summary (non-destructive compaction)
  * @property {string} [modelId] - Model chosen for this chat (per-chat model selection)
- * @property {string} [reasoningEffort] - Reasoning effort chosen for this chat
+ * @property {string} [reasoningEffort] - Explicit chat override; absent means use the model's default.
  */
 
 /**
@@ -432,17 +435,29 @@ async function setCompaction(cfg) {
 }
 
 /**
- * @returns {string}
+ * Read the global reasoning defaults, falling back to the previous default
+ * effort if no valid configuration has been saved.
+ * @returns {import('./reasoning').ReasoningConfig}
  */
-function getReasoningEffort() {
-  return _ctx.globalState.get(REASONING_EFFORT_KEY, "medium");
+function getReasoningDefaults() {
+  const stored = _ctx.globalState.get(REASONING_DEFAULTS_KEY);
+  if (stored !== undefined) {
+    try {
+      return parseReasoningConfig(stored);
+    } catch {
+      // Keep the settings and chat usable if persisted defaults are invalid.
+    }
+  }
+  return getBuiltinReasoningDefaults(_ctx.globalState.get(REASONING_EFFORT_KEY));
 }
 
 /**
- * @param {string} effort - "off" | "low" | "medium" | "high" | "max"
+ * Validate and persist global reasoning defaults without rewriting the legacy effort.
+ * @param {unknown} config
+ * @returns {Promise<void>}
  */
-async function setReasoningEffort(effort) {
-  await _ctx.globalState.update(REASONING_EFFORT_KEY, effort);
+async function setReasoningDefaults(config) {
+  await _ctx.globalState.update(REASONING_DEFAULTS_KEY, parseReasoningConfig(config));
 }
 
 /**
@@ -470,5 +485,5 @@ async function setMcpServers(servers) {
   await _ctx.globalState.update(MCP_KEY, servers);
 }
 
-module.exports = { init, getModels, setModels, getDefaultModel, setDefaultModel, getApiKey, setApiKey, getSystemPrompt, setSystemPrompt, getToolSettings, setToolEnabled, getToolApprovalModes, setToolApprovalMode, getMaxSimultaneousAgents, setMaxSimultaneousAgents, getAutoCloseAgents, setAutoCloseAgents, getMcpApprovalModes, setMcpApprovalMode, clearMcpApprovalMode, getContextFlags, setContextFlag, getUseAgentsMd, setUseAgentsMd, getAgentsMdPath, setAgentsMdPath, getSessions, mutateSessions, getCurrentSessionId, setCurrentSessionId, getSessionsMaxAge, setSessionsMaxAge, getAllSessions, deleteSession, deleteExpiredSessions, getReasoningEffort, setReasoningEffort, getMcpServers, setMcpServers, getCompaction, setCompaction };
+module.exports = { init, getModels, setModels, getDefaultModel, setDefaultModel, getApiKey, setApiKey, getSystemPrompt, setSystemPrompt, getToolSettings, setToolEnabled, getToolApprovalModes, setToolApprovalMode, getMaxSimultaneousAgents, setMaxSimultaneousAgents, getAutoCloseAgents, setAutoCloseAgents, getMcpApprovalModes, setMcpApprovalMode, clearMcpApprovalMode, getContextFlags, setContextFlag, getUseAgentsMd, setUseAgentsMd, getAgentsMdPath, setAgentsMdPath, getSessions, mutateSessions, getCurrentSessionId, setCurrentSessionId, getSessionsMaxAge, setSessionsMaxAge, getAllSessions, deleteSession, deleteExpiredSessions, getReasoningDefaults, setReasoningDefaults, getMcpServers, setMcpServers, getCompaction, setCompaction };
 

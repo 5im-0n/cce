@@ -2,6 +2,7 @@ const vscode = require("vscode");
 const path = require("path");
 const fs = require("fs");
 const Settings = require("./Settings");
+const { parseReasoningConfig } = require("./reasoning");
 const { parseRequestParameters } = require("../providers/request-parameters");
 const processManager = require("../mcp/processManager");
 const log = require("./log").get;
@@ -24,8 +25,8 @@ class ModelConfigPanel {
   static _modelChanges = Promise.resolve();
 
   /**
-   * Register a callback invoked after models are saved/deleted. Listeners are
-   * kept across panel open/close, so they must be safe to call at any time.
+   * Register a callback invoked after models or global reasoning defaults change.
+   * Listeners are kept across panel open/close, so they must be safe to call at any time.
    * Re-registering the same function is a no-op.
    * @param {() => void} listener
    * @returns {() => void} Unregister function.
@@ -68,7 +69,7 @@ class ModelConfigPanel {
     }
   }
 
-  /** Notify every registered chat that the model list changed. */
+  /** Notify every registered chat that models or reasoning defaults changed. */
   static _notifyChanged() {
     for (const listener of Array.from(ModelConfigPanel._listeners)) {
       try {
@@ -85,7 +86,6 @@ class ModelConfigPanel {
    * @param {(() => void)} [onChanged] - optional extra listener for this caller
    */
   static createOrShow(context, onChanged) {
-    const vscode = require("vscode");
     const column = vscode.ViewColumn.Active;
 
     if (onChanged) ModelConfigPanel.addListener(onChanged);
@@ -130,6 +130,9 @@ class ModelConfigPanel {
           break;
         case "moveModel":
           await ModelConfigPanel._queueModelChange(() => ModelConfigPanel._moveModel(msg.configId, msg.direction));
+          break;
+        case "saveReasoningDefaults":
+          await ModelConfigPanel._queueModelChange(() => ModelConfigPanel._saveReasoningDefaults(msg.reasoning, panel));
           break;
         case "saveSystemPrompt":
           await Settings.setSystemPrompt(msg.prompt);
@@ -205,13 +208,37 @@ class ModelConfigPanel {
   // ── private ──────────────────────────────────────────────
 
   /**
-   * Serialize model changes so asynchronous secret storage can't overwrite another change.
+   * Serialize changes to models and reasoning defaults so asynchronous writes
+   * can't overwrite another change or broadcast updates out of order.
    * @param {() => Promise<void>} change
    */
   static _queueModelChange(change) {
     const pending = ModelConfigPanel._modelChanges.then(change);
     ModelConfigPanel._modelChanges = pending.catch(() => {});
     return pending;
+  }
+
+  /**
+   * Save the global defaults and acknowledge the result without refreshing the model form.
+   * @param {unknown} config
+   * @param {vscode.WebviewPanel} panel - The panel that requested the save.
+   */
+  static async _saveReasoningDefaults(config, panel) {
+    let error;
+    try {
+      await Settings.setReasoningDefaults(config);
+    } catch (err) {
+      error = err instanceof Error ? err.message : String(err);
+    }
+
+    if (ModelConfigPanel._panel === panel) {
+      panel.webview.postMessage({
+        type: "reasoningDefaultsSaved",
+        reasoningDefaults: Settings.getReasoningDefaults(),
+        ...(error === undefined ? {} : { error }),
+      });
+    }
+    if (error === undefined) ModelConfigPanel._notifyChanged();
   }
 
   /**
@@ -224,6 +251,7 @@ class ModelConfigPanel {
       type: "dataLoaded",
       modelSave,
       models: Settings.getModels(),
+      reasoningDefaults: Settings.getReasoningDefaults(),
       systemPrompt: Settings.getSystemPrompt(),
       toolSettings: Settings.getToolSettings(),
       toolApprovalModes: Settings.getToolApprovalModes(),
@@ -263,14 +291,16 @@ class ModelConfigPanel {
   }
 
   /**
-   * @param {Omit<import('./Settings').ModelConfig, 'id'> & { apiKey?: string }} config
+   * @param {Omit<import('./Settings').ModelConfig, 'id' | 'reasoning'> & { apiKey?: string, reasoning?: import('./reasoning').ReasoningConfig | null }} config
    */
   static async _addModel(config) {
     try {
       const requestParameters = parseRequestParameters(config.requestParameters);
       const models = Settings.getModels();
-      const { apiKey, ...model } = config; // Never persist or post API keys with model definitions.
+      const { apiKey, reasoning, ...model } = config; // API keys stay in secret storage.
+      /** @type {import('./Settings').ModelConfig} */
       const newModel = { ...model, id: ModelConfigPanel._uuid(), requestParameters };
+      if (reasoning !== undefined && reasoning !== null) newModel.reasoning = parseReasoningConfig(reasoning);
       if (apiKey) await Settings.setApiKey(newModel.id, apiKey);
       models.push(newModel);
       await Settings.setModels(models);
@@ -284,7 +314,7 @@ class ModelConfigPanel {
 
   /**
    * @param {string} configId
-   * @param {Partial<import('./Settings').ModelConfig> & { apiKey?: string }} config
+   * @param {Partial<Omit<import('./Settings').ModelConfig, 'reasoning'>> & { apiKey?: string, reasoning?: import('./reasoning').ReasoningConfig | null }} config
    */
   static async _updateModel(configId, config) {
     try {
@@ -300,6 +330,8 @@ class ModelConfigPanel {
       if (config.modelId !== undefined) next.modelId = config.modelId;
       if (config.endpoint !== undefined) next.endpoint = config.endpoint;
       if (requestParameters !== undefined) next.requestParameters = requestParameters;
+      if (config.reasoning === null) delete next.reasoning;
+      else if (config.reasoning !== undefined) next.reasoning = parseReasoningConfig(config.reasoning);
       if (config.apiKey) await Settings.setApiKey(configId, config.apiKey);
       models[idx] = next;
       await Settings.setModels(models);
@@ -333,6 +365,9 @@ class ModelConfigPanel {
       const clone = { id, name, provider: source.provider, modelId: source.modelId, endpoint: source.endpoint };
       if (source.requestParameters !== undefined) {
         clone.requestParameters = parseRequestParameters(source.requestParameters);
+      }
+      if (source.reasoning !== undefined) {
+        clone.reasoning = parseReasoningConfig(source.reasoning);
       }
       const apiKey = await Settings.getApiKey(configId);
       if (apiKey) {

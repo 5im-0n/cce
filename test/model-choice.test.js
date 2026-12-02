@@ -1,6 +1,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { resolveModelId, resolveEffort, REASONING_EFFORTS } = require("../src/chat/model-choice");
+const { resolveModelId, getModelReasoning, resolveEffort } = require("../src/chat/model-choice");
+const { getBuiltinReasoningDefaults } = require("../src/config/reasoning");
 
 const MODELS = [
   { id: "m1", name: "First" },
@@ -25,19 +26,20 @@ test("no models resolves to an empty id", () => {
   assert.equal(resolveModelId(undefined, "m1", "m1"), "");
 });
 
-test("effort: session value wins, then the default, then medium", () => {
-  assert.equal(resolveEffort("high", "low"), "high");
-  assert.equal(resolveEffort(undefined, "low"), "low");
-  assert.equal(resolveEffort(undefined, undefined), "medium");
+test("model reasoning inherits unless a valid per-model list replaces it", () => {
+  const shared = getBuiltinReasoningDefaults("high");
+  const model = { id: "m1", name: "Custom", modelId: "custom", endpoint: "https://example.com", provider: "openai" };
+  assert.equal(getModelReasoning(model, shared), shared);
+  assert.equal(getModelReasoning({ ...model, reasoning: { levels: [], defaultEffort: "invalid" } }, shared), shared);
+  const reasoning = { levels: ["off", "xxxHigh"], defaultEffort: "xxxHigh" };
+  assert.deepEqual(getModelReasoning({ ...model, reasoning }, shared), reasoning);
+  assert.equal(getModelReasoning({ ...model, provider: "anthropic" }, shared), null);
 });
 
-test("effort: unknown values fall through", () => {
-  assert.equal(resolveEffort("turbo", "low"), "low");
-  assert.equal(resolveEffort("turbo", "also-bad"), "medium");
-});
-
-test("every accepted effort round-trips", () => {
-  for (const effort of REASONING_EFFORTS) {
-    assert.equal(resolveEffort(effort, "medium"), effort);
-  }
+test("effort: exact matching override wins, otherwise use the active list's default", () => {
+  const config = { levels: ["xxxHigh", "low"], defaultEffort: "low" };
+  assert.deepEqual(resolveEffort(config, "xxxHigh"), { effort: "xxxHigh", override: "xxxHigh" });
+  assert.deepEqual(resolveEffort(config, "xxxhigh"), { effort: "low", override: "" });
+  assert.deepEqual(resolveEffort(config), { effort: "low", override: "" });
+  assert.deepEqual(resolveEffort(null, "medium"), { effort: "off", override: "" });
 });

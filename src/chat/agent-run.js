@@ -58,7 +58,7 @@ const REPORT_HEADROOM_CHARS = 1500;
  * @typedef {Object} AgentRunOptions
  * @property {Array<string>} [tasks] - Tasks to spawn, one CCE tab each in the parent chat.
  * @property {import("../config/Settings").ModelConfig} modelConfig
- * @property {string} [reasoningEffort] - "off" | "low" | "medium" | "high" | "max"
+ * @property {string} [reasoningEffort] - The parent chat's effective reasoning effort for its model.
  * @property {AbortSignal} [signal] - Parent cancellation signal.
  */
 

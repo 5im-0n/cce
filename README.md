@@ -84,9 +84,23 @@ replace generated parameter values. For example, OpenRouter provider routing:
 }
 ```
 
-Custom reasoning/thinking values are sent with exactly the spelling you enter,
-without limiting them to the chat dropdown's presets. For an endpoint that
-expects `reasoning.effort`, an illustrative override is:
+### Reasoning levels
+
+In **CCE Settings → Models → Reasoning defaults**, enter one API value per line,
+then select a default from that list. In **Add/Edit Model**, an OpenAI-compatible
+model can inherit the shared settings or replace both the list and default. For
+example, add `xxxHigh` to a model's list and select it in chat; CCE sends
+`xxxHigh` exactly as entered in `reasoning.effort` on `/responses`.
+
+The chat dropdown changes only the current session. Select **Use default** to
+follow the model or shared default again. If you switch to a model that doesn't
+list the selected value, the chat uses the new model's default.
+
+The exact value `off` uses `/chat/completions` without CCE-generated reasoning
+parameters; it does not necessarily turn off the model's internal reasoning.
+Use request JSON for Anthropic or Chat Completions thinking settings. Explicit
+request JSON also takes precedence over generated values on `/responses`. For
+an endpoint that expects `reasoning.effort`, an illustrative JSON override is:
 
 ```json
 {
@@ -176,7 +190,7 @@ More than one conversation can run at the same time. The sidebar chat is the def
 - **Closing a tab aborts its in-flight request**, denies pending approvals and saves the transcript. The session can then be reopened anywhere.
 - **Main editor chats survive a window reload.** Each editor panel restores its main session (or opens a fresh chat if that session was deleted). Agent tabs aren't restored, but saved agent conversations are still available in Sessions.
 - Chats share the workspace, so they can touch the same files. When another chat is modifying the same file (or running a command) at the moment you are asked to approve a tool, the approval card **warns you** — nothing is blocked, you decide. Context comes from the editor, though: `get_selection` reads the *active* editor, whichever chat asked.
-- Model and reasoning effort are remembered per session: reopen a session and it comes back with the model you were using. Picking a model in any chat also updates the default for new chats.
+- Sessions remember their model and any explicit reasoning override. Picking a model also updates the default model for new chats; picking a reasoning level does not change the configured default.
 
 ## Keyboard Shortcuts
 

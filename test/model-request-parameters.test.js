@@ -23,7 +23,7 @@ function setup(t, initialModels = []) {
   let changes = 0;
   Settings.init({
     globalState: {
-      get: (key, fallback) => JSON.parse(JSON.stringify(state.has(key) ? state.get(key) : fallback)),
+      get: (key, fallback) => state.has(key) ? JSON.parse(JSON.stringify(state.get(key))) : fallback,
       update: async (key, value) => { state.set(key, JSON.parse(JSON.stringify(value))); },
     },
     secrets: {

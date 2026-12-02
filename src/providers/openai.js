@@ -64,7 +64,7 @@ const openaiProvider = {
    * @param {AbortSignal} [signal]
    * @param {Array<ToolDefinition>} [tools] - OpenAI tool definitions
    * @param {function(string): void} [onThinking] - Called with reasoning/thinking tokens
-   * @param {string} [reasoningEffort] - "off" | "low" | "medium" | "high" | "max"
+   * @param {string} [reasoningEffort] - Responses API effort value; literal "off" uses Chat Completions.
    * @param {Record<string, any>} [requestParameters] - Per-model API body overrides.
    * @returns {Promise<ChatResult>}
    */

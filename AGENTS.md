@@ -36,7 +36,7 @@ Several chats can be open at once: the sidebar chat plus any number of editor ta
 
 1. **Webview UI is plain HTML/CSS/JS.** No framework overhead.
 2. **No secrets in the webview.** API keys stay in the extension host.
-3. **Model selection is a dropdown in the chat header.** Each chat remembers its model and reasoning effort on its session; changing the model mid-conversation is allowed — subsequent messages use the new model. The last model picked anywhere also becomes the default for new chats.
+3. **Model and reasoning selection are in the chat composer.** Each chat remembers its model and any explicit reasoning override on its session. OpenAI-compatible models inherit shared reasoning levels/default or define their own in Settings; unsupported chat overrides fall back to the selected model's default. The last model picked anywhere also becomes the default for new chats.
 4. **Conversation history lives on the extension host side** and persists as sessions; the webview only renders what it's told.
 5. **Abort support:** every chat request supports an AbortSignal so the user can cancel a long response. Closing a chat tab aborts it, denies its pending approvals and saves the transcript.
 6. **Extension size matters.** Keep dependencies minimal; prefer built-in Node modules.

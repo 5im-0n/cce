@@ -26,7 +26,7 @@ const { applyEdit, lastUserMessageIndex } = require("../conversation/edit");
 const { createApprovalGate } = require("./approvals");
 const { isAbortError } = require("./abort");
 const { handleCopyText: copyText } = require("./clipboard");
-const { resolveModelId, resolveEffort } = require("./model-choice");
+const { resolveModelId, getModelReasoning, resolveEffort } = require("./model-choice");
 
 /**
  * @typedef {import("../context/estimate").ConversationMessage} ConversationMessage
@@ -106,9 +106,9 @@ function createChatController(options) {
   /** @type {string | null} */
   let currentSession = null;
   /** @type {string} */
-  let activeModel = Settings.getDefaultModel();
-  /** @type {string} */
-  let reasoningEffort = Settings.getReasoningEffort() || "medium";
+  let activeModel = "";
+  /** @type {string | undefined} Only explicit chat selections are stored. */
+  let reasoningOverride;
   /** @type {string | null} */
   let summary = null;
   let summaryTurns = 0;
@@ -211,56 +211,67 @@ function createChatController(options) {
 
   // ── models & effort ──
 
+  /** @param {import('../config/Settings').ModelConfig | undefined} [model] */
+  function reasoningFor(model = Settings.getModels().find((m) => m.id === activeModel)) {
+    return getModelReasoning(model, Settings.getReasoningDefaults());
+  }
+
   function postModels() {
     const models = Settings.getModels();
-    // A model can be deleted in Settings while a chat is using it. Re-resolve
-    // only when the chat's model no longer exists, so the dropdown never shows
-    // a stale id — and never flickers away from a model the user just picked
-    // (whose session write may still be in flight).
-    if (models.length > 0 && !models.some((m) => m.id === activeModel)) {
-      const session = findSession(currentSession);
-      activeModel = resolveModelId(models, session && session.modelId, Settings.getDefaultModel());
+    // Keep the current pick if it still exists, even if the session write is
+    // still in flight. When settings remove a model, pick a valid replacement.
+    activeModel = resolveModelId(models, activeModel, Settings.getDefaultModel());
+    const reasoning = reasoningFor(models.find((m) => m.id === activeModel));
+    const { effort, override } = resolveEffort(reasoning, reasoningOverride);
+    if (reasoningOverride && !override) {
+      reasoningOverride = undefined;
+      void persistSessionFields({ reasoningEffort: undefined });
     }
     log.appendLine("Chat " + chatId + ": posting modelsLoaded: " + models.length + " models");
     post({
       type: "modelsLoaded",
       models: models.map((m) => ({ id: m.id, name: m.name })),
       activeModel,
-      reasoningEffort,
+      reasoning,
+      reasoningEffort: effort,
+      reasoningOverride: override,
     });
   }
 
-  /**
-   * Re-resolve model and effort against the current configuration and the
-   * session's stored values, then tell the webview.
-   */
+  /** Restore the session's model and explicit reasoning choice, if any. */
   function refreshModelChoiceFromSession() {
     const session = findSession(currentSession);
-    activeModel = resolveModelId(Settings.getModels(), session && session.modelId, Settings.getDefaultModel());
-    reasoningEffort = resolveEffort(session && session.reasoningEffort, Settings.getReasoningEffort());
+    activeModel = resolveModelId(Settings.getModels(), session?.modelId, Settings.getDefaultModel());
+    reasoningOverride = session?.reasoningEffort;
   }
 
-  /**
-   * @param {string} modelId
-   */
+  /** @param {string} modelId */
   function setModel(modelId) {
-    if (!modelId) return;
+    const model = Settings.getModels().find((m) => m.id === modelId);
+    if (!model) {
+      postModels();
+      return;
+    }
     activeModel = modelId;
-    // The last model picked anywhere becomes the default for new chats, so a
-    // new tab opens with the model you were just using.
+    reasoningOverride = resolveEffort(reasoningFor(model), reasoningOverride).override || undefined;
+    // The last model picked anywhere becomes the default for new chats.
     void Settings.setDefaultModel(modelId);
-    void persistSessionFields({ modelId });
+    void persistSessionFields({ modelId, reasoningEffort: reasoningOverride });
     postModels();
   }
 
   /**
-   * @param {string} effort
+   * @param {string} effort - Empty means use the default, not the literal value "off".
+   * @param {string} [modelId] - Model the dropdown belonged to when it was changed.
    */
-  function setReasoningEffort(effort) {
-    if (!effort) return;
-    reasoningEffort = effort;
-    void Settings.setReasoningEffort(effort);
-    void persistSessionFields({ reasoningEffort: effort });
+  function setReasoningEffort(effort, modelId) {
+    const reasoning = reasoningFor();
+    if ((modelId && modelId !== activeModel) || !reasoning || (effort !== "" && !reasoning.levels.includes(effort))) {
+      postModels();
+      return;
+    }
+    reasoningOverride = effort || undefined;
+    void persistSessionFields({ reasoningEffort: reasoningOverride });
     postModels();
   }
 
@@ -446,6 +457,17 @@ function createChatController(options) {
     const now = new Date().toISOString();
     const messages = conversation;
     const nextTitle = sessionStore.titleFromConversation(messages);
+    // Snapshot the choice before the queued write; the user may open another
+    // session before this one is actually stored.
+    const fields = {
+      messages,
+      summary: summary || undefined,
+      summaryTurns: summaryTurns || 0,
+      summaryCoversUpTo: summaryCoversUpTo || 0,
+      updatedAt: now,
+      modelId: activeModel || undefined,
+      reasoningEffort: reasoningOverride,
+    };
 
     try {
       await Settings.mutateSessions((sessions) => {
@@ -455,15 +477,6 @@ function createChatController(options) {
         sessions.push(...kept);
 
         const existing = sessions.find((s) => s && s.id === sessionId);
-        const fields = {
-          messages,
-          summary: summary || undefined,
-          summaryTurns: summaryTurns || 0,
-          summaryCoversUpTo: summaryCoversUpTo || 0,
-          updatedAt: now,
-          modelId: activeModel || undefined,
-          reasoningEffort,
-        };
         if (existing) {
           Object.assign(existing, fields);
           // Auto-title from the first user message while the title is generic.
@@ -582,6 +595,8 @@ function createChatController(options) {
     title = "Chat";
     setCurrentPointer("");
     hooks.onTitleChanged(title);
+    refreshModelChoiceFromSession();
+    postModels();
     post({ type: "sessionSwitched", sessionId: "" });
     post({ type: "historyRestored", messages: [] });
     postSessions();
@@ -617,6 +632,8 @@ function createChatController(options) {
         title = "Chat";
         setCurrentPointer("");
         hooks.onTitleChanged(title);
+        refreshModelChoiceFromSession();
+        postModels();
         post({ type: "sessionSwitched", sessionId: "" });
         post({ type: "historyRestored", messages: [] });
         postSessions();
@@ -713,6 +730,9 @@ function createChatController(options) {
       const modelConfig = models.find((m) => m.id === activeModel) || models[0];
       if (!modelConfig) return fail("No model configured. Click the settings gear to add one.");
       activeModel = modelConfig.id;
+      // Use the same model and effort throughout this turn, even if the user
+      // changes the dropdown or settings while the response is in flight.
+      const { effort } = resolveEffort(reasoningFor(modelConfig), reasoningOverride);
 
       const apiKey = (await Settings.getApiKey(modelConfig.id)) || "";
       signal.throwIfAborted();
@@ -865,7 +885,7 @@ function createChatController(options) {
       const messages = convertToChatMessages(systemPrompt);
       log.appendLine("Chat " + chatId + ": sending " + tools.length + " total tools to model");
 
-      await chatLoop(messageId, messages, modelConfig, apiKey, provider, tools, budget);
+      await chatLoop(messageId, messages, modelConfig, apiKey, provider, tools, effort, budget);
       signal.throwIfAborted();
       if (turnStopReason === "budget") {
         // A graceful guard stop is not a failure: the chat has a partial answer
@@ -1006,10 +1026,11 @@ function createChatController(options) {
    * @param {string} apiKey
    * @param {import("../providers/registry").Provider} provider
    * @param {Array<import("../tools/definitions").ToolDefinition>} tools
+   * @param {string} reasoningEffort - Effective effort at the start of the turn.
    * @param {number} [budget] - per-request token budget from the loop guard
    * @returns {Promise<void>}
    */
-  async function chatLoop(messageId, messages, modelConfig, apiKey, provider, tools, budget) {
+  async function chatLoop(messageId, messages, modelConfig, apiKey, provider, tools, reasoningEffort, budget) {
     const signal = abortController ? abortController.signal : undefined;
     // Cancellation must unwind to an aborted TurnOutcome, never a normal return.
     signal?.throwIfAborted();
@@ -1214,7 +1235,7 @@ function createChatController(options) {
         // (`trimRounds`) is the only bound, and it drops whole rounds.
         recordToolResult(conversation, tc.id, content);
       }
-      await chatLoop(messageId, messages, modelConfig, apiKey, provider, tools, budget);
+      await chatLoop(messageId, messages, modelConfig, apiKey, provider, tools, reasoningEffort, budget);
       return;
     }
 
@@ -1453,7 +1474,7 @@ function createChatController(options) {
         deleteSession(msg.sessionId);
         break;
       case "setReasoningEffort":
-        setReasoningEffort(msg.effort);
+        setReasoningEffort(msg.effort, msg.modelId);
         break;
       case "requestSessions":
         postSessions();
@@ -1492,20 +1513,14 @@ function createChatController(options) {
 
   // ── initial state ──
 
-  if (initialModelId && Settings.getModels().some((model) => model.id === initialModelId)) {
-    activeModel = initialModelId;
-  }
   if (options.sessionId) {
     const session = findSession(options.sessionId);
     loadIntoMemory(options.sessionId, session);
   } else if (options.restoreCurrent) {
     restoreCurrentSession();
   } else {
-    refreshModelChoiceFromSession();
-    if (initialModelId && Settings.getModels().some((model) => model.id === initialModelId)) {
-      activeModel = initialModelId;
-      if (options.reasoningEffort) reasoningEffort = options.reasoningEffort;
-    }
+    activeModel = resolveModelId(Settings.getModels(), initialModelId, Settings.getDefaultModel());
+    if (activeModel && activeModel === initialModelId) reasoningOverride = options.reasoningEffort;
   }
 
   return {
@@ -1523,7 +1538,7 @@ function createChatController(options) {
     getTitle: () => title,
     getSessionId: () => currentSession,
     getModelId: () => activeModel,
-    getReasoningEffort: () => reasoningEffort,
+    getReasoningEffort: () => resolveEffort(reasoningFor(), reasoningOverride).effort,
     getLastAssistantResponse: () => {
       // Tool rounds are persisted, so an assistant message with only
       // `tool_calls` (no text) can now be the newest one. A parent model must

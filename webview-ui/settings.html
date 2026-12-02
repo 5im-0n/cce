@@ -232,6 +232,22 @@
       color: var(--vscode-descriptionForeground);
       margin-top: 2px;
     }
+    .reasoning-defaults {
+      margin-bottom: 20px;
+      padding-bottom: 20px;
+      border-bottom: 1px solid var(--vscode-sideBarSectionHeader-border);
+    }
+    .reasoning-help { margin-bottom: 12px; }
+    .reasoning-feedback {
+      font-size: 12px;
+      color: var(--vscode-descriptionForeground);
+      align-self: center;
+    }
+    .reasoning-error:not(:empty) {
+      color: var(--vscode-errorForeground);
+      margin-top: 6px;
+    }
+    #saveReasoningDefaultsBtn:disabled { opacity: 0.6; cursor: default; }
 
     .actions { display: flex; gap: 8px; margin-top: 16px; }
     button {
@@ -384,6 +400,26 @@
   <section class="tab-content active" id="tab-models">
     <h2>Models</h2>
 
+    <section class="reasoning-defaults" aria-labelledby="reasoningDefaultsTitle">
+      <h3 id="reasoningDefaultsTitle">Reasoning defaults</h3>
+      <p class="api-key-hint reasoning-help">Shared across workspaces. For OpenAI-compatible models that inherit these settings, the list defines the chat Reasoning menu. The default is used when the chat has no valid selection. A model can replace both below.</p>
+      <div class="form-group">
+        <label for="reasoningDefaultsLevels">Reasoning levels (one API value per line)</label>
+        <textarea id="reasoningDefaultsLevels" rows="4" spellcheck="false" autocapitalize="off" disabled aria-describedby="reasoningDefaultsLevelsHint reasoningDefaultsRouteHint reasoningDefaultsError"></textarea>
+        <p class="api-key-hint" id="reasoningDefaultsLevelsHint">Values appear in this order. Use the spelling and case your API expects, such as <code>xxxHigh</code>.</p>
+      </div>
+      <div class="form-group">
+        <label for="reasoningDefaultsEffort">Default effort</label>
+        <select id="reasoningDefaultsEffort" disabled aria-describedby="reasoningDefaultsError"></select>
+      </div>
+      <p class="api-key-hint" id="reasoningDefaultsRouteHint">The exact lowercase value <code>off</code> is optional. Selecting it in chat uses <code>/chat/completions</code> without CCE-generated reasoning parameters. Every other effort uses <code>/responses</code>. If your endpoint only supports <code>/chat/completions</code>, include <code>off</code> and use it as the default. Explicit request JSON still applies, and the model may still reason internally.</p>
+      <div class="actions">
+        <button type="button" class="btn-primary" id="saveReasoningDefaultsBtn" disabled>Save Reasoning Defaults</button>
+        <span class="reasoning-feedback" id="reasoningDefaultsStatus" role="status"></span>
+      </div>
+      <div class="reasoning-feedback reasoning-error" id="reasoningDefaultsError" role="alert"></div>
+    </section>
+
     <div class="model-list" id="modelList">
       <div class="empty-hint">No models configured yet.</div>
     </div>
@@ -408,7 +444,27 @@
       <div class="form-group">
         <label for="endpoint">API Endpoint</label>
         <input type="text" id="endpoint" placeholder="e.g. https://api.openai.com/v1" />
-        <div class="api-key-hint">For OpenAI-compatible endpoints that don't support the Responses API (vLLM, LiteLLM, local proxies), set the Reasoning effort to "Off" in the chat panel. "Off" only stops CCE-generated reasoning parameters (the request then uses the standard chat endpoint). Explicit request JSON still applies, and the model may still reason internally on its own.</div>
+      </div>
+    </div>
+    <div id="modelReasoningGroup">
+      <div class="form-group">
+        <label for="modelReasoningMode">Reasoning settings</label>
+        <select id="modelReasoningMode" aria-describedby="modelReasoningModeHint">
+          <option value="inherit">Inherit reasoning defaults</option>
+          <option value="replace">Replace with custom levels and default</option>
+        </select>
+        <p class="api-key-hint" id="modelReasoningModeHint">For this model only. To use a chat-completions-only endpoint, make sure the effective list includes lowercase <code>off</code>, and select it in chat.</p>
+      </div>
+      <div id="modelReasoningCustom" hidden>
+        <div class="form-group">
+          <label for="modelReasoningLevels">Custom reasoning levels (one API value per line)</label>
+          <textarea id="modelReasoningLevels" rows="4" spellcheck="false" autocapitalize="off" aria-describedby="reasoningDefaultsLevelsHint modelReasoningError"></textarea>
+        </div>
+        <div class="form-group">
+          <label for="modelReasoningEffort">Custom default effort</label>
+          <select id="modelReasoningEffort" aria-describedby="modelReasoningError"></select>
+          <div class="reasoning-feedback reasoning-error" id="modelReasoningError" role="alert"></div>
+        </div>
       </div>
     </div>
     <div class="form-group">
@@ -420,7 +476,7 @@
     <div class="form-group">
       <label for="requestParameters">Request parameters (JSON, optional)</label>
       <textarea id="requestParameters" rows="7" spellcheck="false" aria-describedby="requestParametersHint requestParametersError" placeholder='{"provider":{"quantizations":["fp16","bf16"]}}'></textarea>
-      <div class="api-key-hint" id="requestParametersHint">Saved per model and merged into every request, including sub-agents and compaction. Objects merge; arrays, scalars, and null replace values. Custom reasoning/thinking values override generated values unchanged. For OpenRouter or other /chat/completions endpoints, set Reasoning effort to "Off" in chat; explicit JSON parameters still apply. A non-Off effort selects /responses for OpenAI-compatible models. Compaction uses /chat/completions for OpenAI-compatible models, even if chat uses /responses; Responses-only options can make compaction fail. Explicit thinking may increase cost. CCE manages model, messages/input, system/instructions, tools/functions, streaming, and conversation references. This is request-body JSON only, not headers or secret storage.</div>
+      <div class="api-key-hint" id="requestParametersHint">This request-body JSON is saved per model and applies to every request that uses the model, including sub-agents and compaction. It is not for headers or secrets. Objects merge; arrays, scalars, and null replace values. Explicit reasoning or thinking values take precedence over CCE-generated values in the request body, even when the chat effort is <code>off</code>. JSON does not change the chat route. For Anthropic, configure thinking here. OpenAI-compatible compaction always uses <code>/chat/completions</code>, so Responses-only options can make it fail. Explicit thinking may increase cost. CCE manages model, messages/input, system/instructions, tools/functions, streaming, and conversation references.</div>
       <div id="requestParametersError" role="alert" style="display:none; color:var(--vscode-errorForeground); margin-top:6px;"></div>
     </div>
     <div class="actions">
@@ -614,6 +670,146 @@
     var saveBtn = document.getElementById('saveBtn');
     var cancelBtn = document.getElementById('cancelBtn');
 
+    function createReasoningEditor(prefix, onEdit) {
+      var levelsEl = document.getElementById(prefix + 'Levels');
+      var effortEl = document.getElementById(prefix + 'Effort');
+      var errorEl = document.getElementById(prefix + 'Error');
+      var preferredEffort = '';
+
+      function readLevels() {
+        return levelsEl.value.split(/\r?\n/).map(function (line) { return line.trim(); }).filter(Boolean);
+      }
+
+      function renderEfforts() {
+        var levels = Array.from(new Set(readLevels()));
+        effortEl.textContent = '';
+        var placeholder = document.createElement('option');
+        placeholder.value = '';
+        placeholder.textContent = levels.length ? 'Select a default effort' : 'Enter reasoning levels first';
+        placeholder.disabled = true;
+        effortEl.appendChild(placeholder);
+        levels.forEach(function (level) {
+          var option = document.createElement('option');
+          option.value = level;
+          option.textContent = level;
+          effortEl.appendChild(option);
+        });
+        effortEl.value = levels.includes(preferredEffort) ? preferredEffort : '';
+      }
+
+      function showError(message, field) {
+        levelsEl.removeAttribute('aria-invalid');
+        effortEl.removeAttribute('aria-invalid');
+        errorEl.textContent = message;
+        if (field) {
+          field.setAttribute('aria-invalid', 'true');
+          field.focus();
+        }
+      }
+
+      levelsEl.addEventListener('input', function () {
+        renderEfforts();
+        showError('');
+        if (onEdit) onEdit();
+      });
+      effortEl.addEventListener('change', function () {
+        preferredEffort = effortEl.value;
+        showError('');
+        if (onEdit) onEdit();
+      });
+
+      return {
+        set: function (reasoning) {
+          levelsEl.value = reasoning ? reasoning.levels.join('\n') : '';
+          preferredEffort = reasoning ? reasoning.defaultEffort : '';
+          renderEfforts();
+          showError('');
+        },
+        read: function () {
+          var levels = readLevels();
+          var defaultEffort = effortEl.value;
+          if (!levels.length) {
+            showError('Enter at least one reasoning level.', levelsEl);
+          } else if (new Set(levels).size !== levels.length) {
+            showError('Each reasoning level must be unique (case-sensitive).', levelsEl);
+          } else if (!levels.includes(defaultEffort)) {
+            showError('Select a default effort from the list.', effortEl);
+          } else {
+            return { levels: levels, defaultEffort: defaultEffort };
+          }
+          return null;
+        },
+        setDisabled: function (disabled) {
+          levelsEl.disabled = disabled;
+          effortEl.disabled = disabled;
+        },
+        showError: showError
+      };
+    }
+
+    var savedReasoningDefaults = null;
+    var reasoningDefaultsDirty = false;
+    var reasoningDefaultsPending = false;
+    var reasoningDefaultsStatus = document.getElementById('reasoningDefaultsStatus');
+    var saveReasoningDefaultsBtn = document.getElementById('saveReasoningDefaultsBtn');
+    var reasoningDefaultsEditor = createReasoningEditor('reasoningDefaults', function () {
+      reasoningDefaultsDirty = true;
+      reasoningDefaultsStatus.textContent = '';
+    });
+
+    function loadReasoningDefaults(reasoning) {
+      if (reasoning && Array.isArray(reasoning.levels) && typeof reasoning.defaultEffort === 'string') {
+        savedReasoningDefaults = reasoning;
+        // A model save or another refresh can arrive while the defaults are being edited.
+        if (!reasoningDefaultsDirty && !reasoningDefaultsPending) reasoningDefaultsEditor.set(reasoning);
+      }
+      updateReasoningDefaultsControls();
+    }
+
+    function updateReasoningDefaultsControls() {
+      var disabled = !savedReasoningDefaults || reasoningDefaultsPending;
+      reasoningDefaultsEditor.setDisabled(disabled);
+      saveReasoningDefaultsBtn.disabled = disabled;
+    }
+
+    saveReasoningDefaultsBtn.addEventListener('click', function () {
+      if (saveReasoningDefaultsBtn.disabled) return;
+      var reasoning = reasoningDefaultsEditor.read();
+      if (!reasoning) return;
+      reasoningDefaultsPending = true;
+      reasoningDefaultsStatus.textContent = 'Saving…';
+      reasoningDefaultsEditor.showError('');
+      updateReasoningDefaultsControls();
+      vscode.postMessage({ type: 'saveReasoningDefaults', reasoning: reasoning });
+    });
+
+    var modelReasoningGroup = document.getElementById('modelReasoningGroup');
+    var modelReasoningMode = document.getElementById('modelReasoningMode');
+    var modelReasoningCustom = document.getElementById('modelReasoningCustom');
+    var modelReasoningEditor = createReasoningEditor('modelReasoning');
+    var hasCustomReasoningDraft = false;
+
+    function updateModelReasoningVisibility() {
+      modelReasoningGroup.hidden = providerEl.value !== 'openai';
+      modelReasoningCustom.hidden = modelReasoningMode.value !== 'replace';
+    }
+
+    function setModelReasoning(reasoning) {
+      hasCustomReasoningDraft = !!(reasoning && Array.isArray(reasoning.levels));
+      modelReasoningMode.value = hasCustomReasoningDraft ? 'replace' : 'inherit';
+      modelReasoningEditor.set(hasCustomReasoningDraft ? reasoning : null);
+      updateModelReasoningVisibility();
+    }
+
+    providerEl.addEventListener('change', updateModelReasoningVisibility);
+    modelReasoningMode.addEventListener('change', function () {
+      if (modelReasoningMode.value === 'replace' && !hasCustomReasoningDraft) {
+        modelReasoningEditor.set(savedReasoningDefaults);
+        hasCustomReasoningDraft = true;
+      }
+      updateModelReasoningVisibility();
+    });
+
     var editingId = null;
 
     function setEditingMode(id, model) {
@@ -632,6 +828,7 @@
       apiKeyEl.value = '';
       requestParametersEl.value = model.requestParameters && Object.keys(model.requestParameters).length
         ? JSON.stringify(model.requestParameters, null, 2) : '';
+      setModelReasoning(model.reasoning);
       showModelError('');
       displayNameEl.focus();
     }
@@ -651,6 +848,7 @@
       endpointEl.value = '';
       apiKeyEl.value = '';
       requestParametersEl.value = '';
+      setModelReasoning(null);
       showModelError('');
     }
 
@@ -732,6 +930,12 @@
       var mdlId = modelIdEl.value.trim();
       if (!name || !mdlId || modelSavePending) return;
 
+      var reasoning = null;
+      if (providerEl.value === 'openai' && modelReasoningMode.value === 'replace') {
+        reasoning = modelReasoningEditor.read();
+        if (!reasoning) return;
+      }
+
       // Check syntax locally; the host authoritatively validates managed/unsafe keys.
       var requestParameters = {};
       try {
@@ -758,6 +962,7 @@
         apiKey: apiKeyEl.value.trim(),
         requestParameters: requestParameters
       };
+      if (providerEl.value === 'openai') config.reasoning = reasoning;
 
       if (editingId) {
         vscode.postMessage({ type: 'updateModel', configId: editingId, config: config });
@@ -1197,6 +1402,7 @@
     window.addEventListener('message', function (e) {
       var msg = e.data;
       if (msg.type === 'dataLoaded') {
+        loadReasoningDefaults(msg.reasoningDefaults);
         if (msg.modelSave && modelSavePending) {
           modelSavePending = false;
           saveBtn.disabled = false;
@@ -1221,6 +1427,19 @@
         compactionModeEl.value = comp.mode || 'off';
         compactionThresholdEl.value = comp.threshold || 300000;
         compactionKeepTurnsEl.value = comp.keepTurns || 10;
+      }
+      if (msg.type === 'reasoningDefaultsSaved' && reasoningDefaultsPending) {
+        reasoningDefaultsPending = false;
+        if (msg.error !== undefined) {
+          reasoningDefaultsDirty = true;
+          loadReasoningDefaults(msg.reasoningDefaults);
+          reasoningDefaultsStatus.textContent = '';
+          reasoningDefaultsEditor.showError(msg.error || 'Could not save reasoning defaults.');
+        } else {
+          reasoningDefaultsDirty = false;
+          loadReasoningDefaults(msg.reasoningDefaults);
+          reasoningDefaultsStatus.textContent = 'Saved.';
+        }
       }
       if (msg.type === 'modelsChanged') {
         renderModelList(msg.models);

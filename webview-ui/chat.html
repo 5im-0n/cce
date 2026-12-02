@@ -790,13 +790,7 @@
         <select data-ui="modelSelect">
           <option value="">No models</option>
         </select>
-        <select data-ui="reasoningSelect" title="Reasoning effort — non-'Off' values require an OpenAI endpoint that supports the Responses API. 'Off' only skips the reasoning parameter (the request then uses the standard chat endpoint); the model may still reason internally on its own.">
-          <option value="off">Off</option>
-          <option value="low">Low</option>
-          <option value="medium" selected>Medium</option>
-          <option value="high">High</option>
-          <option value="max">Max</option>
-        </select>
+        <select data-ui="reasoningSelect" aria-label="Reasoning effort" title="Reasoning effort for this chat. Off uses Chat Completions; other levels use the Responses API. Explicit request JSON still applies." hidden disabled></select>
         <button data-ui="sendBtn" title="Send">
           <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor">
             <path d="M15.854.146a.5.5 0 0 1 .113.534l-5 14a.5.5 0 0 1-.934.028L7.76 9.24 3.292 6.967a.5.5 0 0 1 .028-.934l14-5a.5.5 0 0 1 .534.113z"/>
@@ -1346,10 +1340,25 @@
     }
 
     // ── model dropdown ──
-    function populateModels(models, activeModel, reasoningEffort) {
+    function populateModels(models, activeModel, reasoning, reasoningOverride) {
       currentModelId = activeModel;
-      if (reasoningEffort) reasoningSelect.value = reasoningEffort;
       modelSelect.innerHTML = "";
+      reasoningSelect.replaceChildren();
+      reasoningSelect.hidden = !reasoning;
+      reasoningSelect.disabled = !reasoning;
+      if (reasoning) {
+        var defaultOption = document.createElement("option");
+        defaultOption.value = "";
+        defaultOption.textContent = "Use default (" + reasoning.defaultEffort + ")";
+        reasoningSelect.appendChild(defaultOption);
+        reasoning.levels.forEach(function (level) {
+          var option = document.createElement("option");
+          option.value = level;
+          option.textContent = level;
+          reasoningSelect.appendChild(option);
+        });
+        reasoningSelect.value = reasoningOverride || "";
+      }
 
       if (!models || models.length === 0) {
         var o = document.createElement("option");
@@ -1412,13 +1421,13 @@
         return;
       }
       if (v) {
-        currentModelId = v;
+        reasoningSelect.disabled = true; // Wait for the new model's list.
         send({ type: "setModel", modelId: v });
       }
     });
 
     reasoningSelect.addEventListener("change", function () {
-      send({ type: "setReasoningEffort", effort: reasoningSelect.value });
+      send({ type: "setReasoningEffort", modelId: currentModelId, effort: reasoningSelect.value });
     });
 
     settingsBtn.addEventListener("click", function () {
@@ -1444,7 +1453,7 @@
         finishCopy(m);
 
       } else if (m.type === "modelsLoaded") {
-        populateModels(m.models, m.activeModel, m.reasoningEffort);
+        populateModels(m.models, m.activeModel, m.reasoning, m.reasoningOverride);
 
       } else if (m.type === "sessionsLoaded") {
         renderSessions(m.sessions, m.currentSessionId, m.busySessionIds);

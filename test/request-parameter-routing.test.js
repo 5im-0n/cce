@@ -53,7 +53,7 @@ function setupController(options) {
   const settings = {
     getModels: () => [model],
     getDefaultModel: () => model.id,
-    getReasoningEffort: () => "high",
+    getReasoningDefaults: () => ({ levels: ["off", "high", "xxxHigh"], defaultEffort: "high" }),
     getApiKey: async () => "key",
     getSystemPrompt: () => "",
     getUseAgentsMd: () => false,
@@ -165,6 +165,19 @@ test("main chat and recursive tool-loop sends both receive per-model parameters"
   assert.equal(requests.length, 2);
   const toolMessage = requests[1].find((m) => m.role === "tool");
   assert.equal(toolMessage.content, "tool result");
+});
+
+test("a custom chat selection reaches the provider without changing its case", async () => {
+  const requests = [];
+  const { controller } = setupController({ provider: { chat: async (...args) => {
+    requests.push(args);
+    return { text: "Finished" };
+  } } });
+  controller.handleMessage({ type: "setReasoningEffort", modelId: model.id, effort: "xxxHigh" });
+  controller.handleMessage({ type: "sendMessage", messageId: "message", text: "Hello" });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(requests.length, 1);
+  checkArguments(requests[0], "xxxHigh");
 });
 
 test("compaction passes parameters despite turning off generated reasoning", async () => {

@@ -22,7 +22,7 @@ function setup(writeText) {
     "../config/Settings": {
       getModels: () => [],
       getDefaultModel: () => "",
-      getReasoningEffort: () => "medium",
+      getReasoningDefaults: () => ({ levels: ["medium"], defaultEffort: "medium" }),
       getSessions: () => [],
       getCurrentSessionId: () => "",
       setCurrentSessionId: () => {},
