@@ -157,12 +157,13 @@ The scan stops after ${MAX_FILES_SCANNED.toLocaleString("en-US")} files; results
     function: {
       name: "agent",
       description:
-        "Spawn parallel sub-agents to work on multiple independent tasks simultaneously. " +
+        "IMPORTANT: Sub-agents start with zero context from this chat. They cannot see the user's messages, your replies, attachments, tool calls or results, or other agents' findings. " +
+        "Each agent receives only its own task string from you. Write a standalone brief for each agent: include the goal, relevant files and findings, user constraints, and what to return. " +
+        "Do not use references like 'as discussed above' or 'the other file'. If a task depends on another agent's findings, wait for them and include the relevant details in the next task. " +
+        "Spawn parallel sub-agents for independent tasks (e.g., searching multiple files or researching multiple topics). " +
         "Each sub-agent opens in a CCE tab inside the parent chat, runs independently, and returns its final result here; this call waits for the agents it starts. " +
-        "Use this when you can break work into parallel pieces (e.g., searching multiple files, analyzing different parts of code, researching multiple topics at once). " +
         "Sub-agents have the same tools as a normal chat, run as many tool rounds as they need until they answer or reach the context budget, and each asks for its own tool approvals in its own tab. " +
         "The user can stop any of them; a stopped, failed or never-started agent says so in the result, along with whatever it produced. " +
-        "Give each sub-agent a complete, self-contained prompt with enough context to work independently. " +
         "The current available simultaneous-agent capacity is supplied below; do not submit more tasks than that.",
       parameters: {
         type: "object",
@@ -170,7 +171,7 @@ The scan stops after ${MAX_FILES_SCANNED.toLocaleString("en-US")} files; results
           tasks: {
             type: "array",
             items: { type: "string" },
-            description: "List of prompts. Each prompt is sent to a separate sub-agent in parallel.",
+            description: "One task prompt per sub-agent.",
           },
         },
         required: ["tasks"],
@@ -299,7 +300,6 @@ function attachAgentCapacity(tool, capacity) {
           ...params.properties,
           tasks: {
             ...params.properties.tasks,
-            description: "List of prompts. Each prompt opens a separate visible agent tab and counts against the current capacity: " + currentCapacity,
             maxItems: available,
           },
         },
