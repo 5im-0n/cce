@@ -23,6 +23,9 @@
       flex-direction: column;
       min-height: 0;
     }
+    .chat-pane.agent-pane {
+      border: 1px solid var(--vscode-textLink-foreground, #007acc);
+    }
     .chat-pane[hidden], .chat-tabs[hidden] { display: none; }
     .chat-tabs {
       display: flex;
@@ -1795,6 +1798,7 @@
       root.hidden = true;
       root.id = "chat-pane-" + id;
       root.setAttribute("role", "tabpanel");
+      if (!isRoot) root.classList.add("agent-pane");
       document.body.appendChild(root);
 
       var wrap = document.createElement("div");
