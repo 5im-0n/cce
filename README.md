@@ -175,7 +175,9 @@ Every tool call is gated by an approval policy before it executes:
 
 ### MCP Servers
 
-Add Model Context Protocol servers via **Settings → MCP**. Each server needs a **URL** and optional custom **headers**. Toggle servers on/off per-session.
+Add Model Context Protocol servers via **Settings → MCP**. Configure an HTTP URL with optional headers, or a local stdio command. Toggle individual servers on or off.
+
+Below **Add Server**, **Diagnostics** lists each enabled server's tools or explains why discovery failed. Use **Refresh** to check a server again. A discovery failure does not hide tools from other servers. HTTP errors show a redacted preview; **Open full diagnostics** opens the captured exchange in a read-only VS Code editor after a warning. It may contain credentials. No full dump is written to the CCE output log. For local servers the same button shows recent process diagnostics and stderr.
 
 ### Parallel Chats
 

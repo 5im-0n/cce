@@ -775,10 +775,12 @@ function createChatController(options) {
 
       // Fetch MCP tools (both HTTP and stdio)
       try {
-        const mcpTools = await fetchMcpTools();
+        const mcpTools = await fetchMcpTools((server, message) => {
+          log.appendLine(`MCP fetch FAILED [${server.id}]: ${message}`);
+        });
         tools = tools.concat(mcpTools);
-      } catch (e) {
-        log.appendLine("MCP fetch FAILED: " + (e instanceof Error ? (e.stack || e.message) : String(e)));
+      } catch {
+        log.appendLine("MCP discovery failed before listing servers.");
       }
       signal.throwIfAborted();
 

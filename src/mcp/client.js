@@ -1,72 +1,85 @@
 const Settings = require("../config/Settings");
 const processManager = require("./processManager");
+const { httpRpcCall, mcpError } = require("./http");
+
+/** @typedef {import('../config/Settings').McpServer} McpServer */
+/** @typedef {{ name: string, description?: string, inputSchema?: object }} McpToolInfo */
+/** @typedef {{ tools: McpToolInfo[], nextCursor?: string }} McpToolPage */
+/** @typedef {{ content?: Array<{ type: string, text?: string }> }} McpCallResult */
+
+/** @param {any} result @returns {result is McpToolPage} */
+function isToolPage(result) {
+  return Array.isArray(result?.tools) && result.tools.every(tool =>
+    typeof tool?.name === "string" && !!tool.name.trim()) &&
+    (result.nextCursor === undefined || typeof result.nextCursor === "string");
+}
 
 /**
- * MCP (Model Context Protocol) client.
- * Supports HTTP transport (JSON-RPC over POST) and stdio transport
- * (JSON-RPC over child process stdin/stdout).
+ * Discover one server's tools; throw a safe error with optional host-only HTTP diagnostics.
+ * @param {McpServer} server
+ * @param {{ captureDiagnostics?: boolean }} [options]
+ * @returns {Promise<McpToolInfo[]>}
  */
-
-/**
- * @typedef {Object} McpToolInfo
- * @property {string} name
- * @property {string} [description]
- * @property {object} [inputSchema]
- */
-
-/**
- * @typedef {Object} McpRpcResult
- * @property {Array<McpToolInfo>} [tools]
- * @property {Array<{ type: string, text?: string }>} [content]
- */
-
-/**
- * @typedef {Object} McpToolDefinition
- * @property {"function"} type
- * @property {Object} function
- * @property {string} function.name
- * @property {string} function.description
- * @property {object} function.parameters
- * @property {string} _mcpServerId
- * @property {string} _mcpToolName
- */
-
-/**
- * @returns {Promise<Array<McpToolDefinition>>}
- */
-async function fetchMcpTools() {
-  const servers = Settings.getMcpServers().filter((s) => s.enabled !== false);
-  if (servers.length === 0) return [];
-
-  const allTools = [];
-  for (const server of servers) {
-    try {
-      /** @type {McpRpcResult} */
-      let result;
-      if (_isStdio(server)) {
-        result = await processManager.sendRequest(server.id, "tools/list", {});
-      } else {
-        result = await _httpRpcCall(server, "tools/list", {});
+async function discoverMcpTools(server, { captureDiagnostics = false } = {}) {
+  /** @type {McpToolInfo[]} */
+  const tools = [];
+  const seenCursors = new Set();
+  let cursor;
+  do {
+    const params = cursor ? { cursor } : {};
+    /** @param {any} result */
+    const validatePage = result => isToolPage(result) && !seenCursors.has(result.nextCursor);
+    /** @type {McpToolPage} */
+    let page;
+    if (server.command) {
+      try {
+        page = await processManager.sendRequest(server.id, "tools/list", params);
+      } catch (err) {
+        // Only propagate messages created locally by the process manager, not
+        // arbitrary server errors (the raw process log is kept separately).
+        throw mcpError(err instanceof Error ? err.message : "MCP stdio request failed.");
       }
-      const tools = (result.tools || []).map((t) =>
-        /** @type {McpToolDefinition} */ ({
-          type: "function",
-          function: {
-            name: "mcp__" + server.id + "__" + t.name,
-            description: t.description || "",
-            parameters: t.inputSchema || { type: "object", properties: {} },
-          },
-          _mcpServerId: server.id,
-          _mcpToolName: t.name,
-        })
-      );
-      allTools.push(...tools);
-    } catch (e) {
-      // Re-throw with server name for logging in extension.js
-      throw new Error(server.name + ": " + (e instanceof Error ? e.message : String(e)));
+      if (!validatePage(page)) throw mcpError("MCP server returned an invalid tools list or repeated a pagination cursor.");
+    } else {
+      page = await httpRpcCall(server, "tools/list", params, captureDiagnostics, validatePage);
     }
-  }
-  return allTools;
+    for (const tool of page.tools) {
+      tools.push({
+        name: tool.name,
+        description: typeof tool.description === "string" ? tool.description : "",
+        inputSchema: tool.inputSchema,
+      });
+    }
+    cursor = page.nextCursor;
+    if (cursor) seenCursors.add(cursor);
+  } while (cursor);
+  return tools;
+}
+
+/**
+ * Collect tools for a chat turn. A failing server never hides tools from another.
+ * @param {(server: McpServer, message: string) => void} [onFailure]
+ * @returns {Promise<import('../tools/definitions').ToolDefinition[]>}
+ */
+async function fetchMcpTools(onFailure) {
+  const servers = Settings.getMcpServers().filter(server => server.enabled !== false);
+  const perServer = await Promise.all(servers.map(async server => {
+    try {
+      const tools = await discoverMcpTools(server);
+      return tools.map(tool => ({
+        type: /** @type {const} */ ("function"),
+        function: {
+          name: `mcp__${server.id}__${tool.name}`,
+          description: tool.description || "",
+          parameters: tool.inputSchema || { type: "object", properties: {} },
+        },
+      }));
+    } catch (error) {
+      onFailure?.(server, error instanceof Error ? error.message : "Discovery failed.");
+      return [];
+    }
+  }));
+  return perServer.flat();
 }
 
 /**
@@ -76,109 +89,21 @@ async function fetchMcpTools() {
  * @returns {Promise<string>}
  */
 async function callMcpTool(serverId, toolName, args) {
-  const servers = Settings.getMcpServers();
-  const server = servers.find((s) => s.id === serverId);
-  if (!server) return "Error: MCP server not found.";
+  const server = Settings.getMcpServers().find(s => s.id === serverId && s.enabled !== false);
+  if (!server) return "Error: MCP server not found or disabled.";
 
+  /** @type {McpCallResult} */
   let result;
+  const params = { name: toolName, arguments: args };
   try {
-    if (_isStdio(server)) {
-      result = await processManager.sendRequest(server.id, "tools/call", {
-        name: toolName,
-        arguments: args,
-      });
-    } else {
-      result = await _httpRpcCall(server, "tools/call", {
-        name: toolName,
-        arguments: args,
-      });
-    }
-  } catch (e) {
-    return "MCP error: " + (e instanceof Error ? e.message : String(e));
+    result = server.command
+      ? await processManager.sendRequest(server.id, "tools/call", params)
+      : await httpRpcCall(server, "tools/call", params, false, value => value !== null && typeof value === "object");
+  } catch (err) {
+    return "MCP error: " + (err instanceof Error ? err.message : String(err));
   }
-
-  /** @type {McpRpcResult} */
-  const content = result || {};
-  return (content.content || [])
-    .map((c) => (c.type === "text" ? c.text : JSON.stringify(c)))
-    .join("\n") || "(no output)";
+  return (result?.content || [])
+    .map(c => c.type === "text" ? c.text : JSON.stringify(c)).join("\n") || "(no output)";
 }
 
-/**
- * Check if an MCP server uses stdio transport.
- * @param {{ command?: string, url?: string }} server
- * @returns {boolean}
- */
-function _isStdio(server) {
-  return !!(server.command);
-}
-
-/**
- * JSON-RPC call over HTTP POST.
- * @param {{ url?: string, headers?: Record<string, string> }} server
- * @param {string} method
- * @param {object} params
- * @returns {Promise<any>} - JSON-RPC result payload (shape depends on the method)
- */
-async function _httpRpcCall(server, method, params) {
-  if (!server.url) {
-    throw new Error("MCP server has no URL configured");
-  }
-
-  const headers = {
-    "Content-Type": "application/json",
-    Accept: "application/json, text/event-stream",
-    ...(server.headers || {}),
-  };
-
-  const body = {
-    jsonrpc: "2.0",
-    id: Date.now().toString(),
-    method,
-    params,
-  };
-
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 15000);
-
-  try {
-    const response = await fetch(server.url, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(body),
-      signal: controller.signal,
-    });
-
-    if (!response.ok) {
-      throw new Error("HTTP " + response.status);
-    }
-
-    const text = await response.text();
-
-    // Try plain JSON first
-    if (text.trim().startsWith("{")) {
-      const data = JSON.parse(text);
-      return data.result || data;
-    }
-
-    // Parse SSE: "event: message\ndata: {...}\n\n"
-    const events = text.split(/\n\n/).filter(Boolean);
-    for (const evt of events) {
-      const dataLine = evt.split("\n").find(l => l.startsWith("data:"));
-      if (dataLine) {
-        const json = dataLine.slice(5).trim();
-        if (json) {
-          const parsed = JSON.parse(json);
-          if (parsed.result || parsed.error) return parsed.result || parsed;
-        }
-      }
-    }
-
-    throw new Error("No valid JSON-RPC response in SSE stream");
-  } finally {
-    clearTimeout(timeout);
-  }
-}
-
-module.exports = { fetchMcpTools, callMcpTool };
-
+module.exports = { discoverMcpTools, fetchMcpTools, callMcpTool };

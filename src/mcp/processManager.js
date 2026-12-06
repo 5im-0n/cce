@@ -1,126 +1,216 @@
 const { spawn } = require("child_process");
+const { stripVTControlCharacters } = require("node:util");
 const log = require("../config/log").get();
 
-/**
- * Manages child processes for stdio-based MCP servers.
- * Each server gets its own spawned process; requests are sent via stdin
- * and responses are read from stdout using JSON-RPC 2.0.
- *
- * @type {Map<string, { process: import("child_process").ChildProcess, pending: Map<string, { resolve: function, reject: function, timer: NodeJS.Timeout }>, buffer: string }>}
- */
+/** @typedef {{ resolve: (value: any) => void, reject: (error: Error) => void, timer: NodeJS.Timeout }} PendingRequest */
+/** @typedef {{ process: import("child_process").ChildProcess, generation: symbol, pending: Map<string, PendingRequest>, buffer: string, stdinFailed: boolean, killTimer?: NodeJS.Timeout }} ProcessEntry */
+/** @typedef {{ generation: symbol, status: string, stderr: string, truncated: boolean, error?: string }} Diagnostics */
+
+/** @type {Map<string, ProcessEntry>} */
 const processes = new Map();
+/** @type {Map<string, Diagnostics>} */
+const diagnostics = new Map();
 
 const REQUEST_TIMEOUT = 30_000;
+const STDERR_LIMIT = 16_384;
+const ERROR_LIMIT = 1_024;
+
+/** @param {string} serverId @param {symbol} generation */
+function currentDiagnostics(serverId, generation) {
+  const record = diagnostics.get(serverId);
+  return record?.generation === generation ? record : undefined;
+}
+
+/** @param {string} serverId @param {symbol} generation @param {string} status */
+function setStatus(serverId, generation, status) {
+  const record = currentDiagnostics(serverId, generation);
+  if (record) record.status = status;
+}
+
+/** @param {string} serverId @param {symbol} generation @param {string} message @param {unknown} error */
+function recordError(serverId, generation, message, error) {
+  // Node errors may contain the command line. Keep their details host-side only.
+  log.appendLine(`MCP: ${message} for "${serverId}"`);
+  const record = currentDiagnostics(serverId, generation);
+  if (record) {
+    const detail = error instanceof Error ? error.message : String(error);
+    record.error = `${message}: ${Buffer.from(detail.slice(0, ERROR_LIMIT)).toString()}`;
+  }
+}
+
+/** @param {ProcessEntry} entry @param {Error} error */
+function rejectPending(entry, error) {
+  for (const pending of entry.pending.values()) {
+    clearTimeout(pending.timer);
+    pending.reject(error);
+  }
+  entry.pending.clear();
+}
+
+/** @param {string} serverId @param {ProcessEntry} entry @param {unknown} error */
+function failStdin(serverId, entry, error) {
+  // A failed pipe write can invoke both its callback and the stream's error handler.
+  if (processes.get(serverId) !== entry || entry.stdinFailed) return;
+  entry.stdinFailed = true;
+  recordError(serverId, entry.generation, "stdin write failed", error);
+  rejectPending(entry, new Error(`MCP server "${serverId}" stdin write failed`));
+}
 
 /**
- * Start a stdio MCP server process.
+ * Start a stdio MCP server process. A new attempt replaces the previous diagnostics.
  * @param {{ id: string, command?: string, args?: string[] }} server
- * @returns {number|undefined} - pid of the spawned process, or undefined if
- *   the server was already running or has no command configured.
+ * @returns {number|undefined} - pid, or undefined if already running or unable to start.
  */
 function start(server) {
-  if (processes.has(server.id)) {
-    log.appendLine(`MCP process already running for "${server.id}"`);
-    return;
+  const serverId = server.id;
+  if (processes.has(serverId)) {
+    log.appendLine(`MCP process already running for "${serverId}"`);
+    return undefined;
   }
+
+  const generation = Symbol();
+  diagnostics.set(serverId, { generation, status: "Starting", stderr: "", truncated: false });
   if (!server.command) {
-    log.appendLine(`MCP: cannot start "${server.id}" — no command configured`);
-    return;
+    const status = "Start failed: no command configured";
+    setStatus(serverId, generation, status);
+    log.appendLine(`MCP: ${status} for "${serverId}"`);
+    return undefined;
   }
 
-  const args = server.args || [];
-  log.appendLine(`MCP: spawning "${server.command}" with args [${args.join(", ")}]`);
-
+  log.appendLine(`MCP: starting process for "${serverId}"`);
   /** @type {import("child_process").ChildProcess} */
-  const proc = spawn(server.command, args, {
-    stdio: ["pipe", "pipe", "pipe"],
-    shell: true,
-    env: { ...process.env },
-  });
+  let proc;
+  try {
+    proc = spawn(server.command, server.args || [], {
+      stdio: ["pipe", "pipe", "pipe"],
+      shell: true,
+      env: { ...process.env },
+    });
+  } catch (error) {
+    setStatus(serverId, generation, "Start failed");
+    recordError(serverId, generation, "spawn failed", error);
+    return undefined;
+  }
 
+  /** @type {ProcessEntry} */
   const entry = {
     process: proc,
+    generation,
     pending: new Map(),
     buffer: "",
+    stdinFailed: false,
   };
+  processes.set(serverId, entry);
 
   proc.stdout?.on("data", (data) => {
+    if (processes.get(serverId) !== entry) return;
     entry.buffer += data.toString();
-    // Process complete lines from buffer
     let newlineIdx;
     while ((newlineIdx = entry.buffer.indexOf("\n")) !== -1) {
       const line = entry.buffer.slice(0, newlineIdx).trim();
       entry.buffer = entry.buffer.slice(newlineIdx + 1);
       if (!line) continue;
+      let response;
       try {
-        const response = JSON.parse(line);
-        const pending = entry.pending.get(response.id);
-        if (pending) {
-          clearTimeout(pending.timer);
-          entry.pending.delete(response.id);
-          if (response.error) {
-            pending.reject(new Error(JSON.stringify(response.error)));
-          } else {
-            pending.resolve(response.result || {});
-          }
-        }
-      } catch (e) {
-        log.appendLine(
-          `MCP: failed to parse response: ${e instanceof Error ? e.message : String(e)} — line: ${line.slice(0, 200)}`
-        );
+        response = JSON.parse(line);
+      } catch {
+        log.appendLine(`MCP: failed to parse response for "${serverId}"`);
+        continue;
+      }
+      const pending = entry.pending.get(response?.id);
+      if (!pending) continue;
+      clearTimeout(pending.timer);
+      entry.pending.delete(response.id);
+      if (response.error) {
+        // Callers can log request failures; don't propagate arbitrary server output.
+        const code = response.error.code;
+        const suffix = Number.isInteger(code) ? ` (code ${code})` : "";
+        recordError(serverId, generation, "JSON-RPC error" + suffix, JSON.stringify(response.error));
+        pending.reject(new Error(`MCP server "${serverId}" returned a JSON-RPC error${suffix}`));
+      } else {
+        pending.resolve(response.result || {});
       }
     }
   });
 
-  proc.stderr?.on("data", (data) => {
-    log.appendLine(`MCP stderr [${server.id}]: ${data.toString().trim()}`);
-  });
-
-  proc.on("error", (err) => {
-    log.appendLine(`MCP process error [${server.id}]: ${err.message}`);
-  });
-
-  proc.on("exit", (code, signal) => {
-    log.appendLine(`MCP process exited [${server.id}]: code=${code} signal=${signal}`);
-    // Reject all pending requests
-    for (const [, pending] of entry.pending) {
-      clearTimeout(pending.timer);
-      pending.reject(new Error(`Process exited with code ${code}`));
+  proc.stderr?.setEncoding("utf8").on("data", (data) => {
+    // Stderr can arrive after exit (or stop), but only belongs to this attempt.
+    const record = currentDiagnostics(serverId, generation);
+    if (!record) return;
+    const text = record.stderr + data;
+    if (text.length > STDERR_LIMIT) {
+      // Copy the tail rather than retaining a slice backed by a large chunk.
+      record.stderr = Buffer.from(text.slice(-STDERR_LIMIT)).toString();
+      record.truncated = true;
+    } else {
+      record.stderr = text;
     }
-    processes.delete(server.id);
   });
 
-  processes.set(server.id, entry);
-  log.appendLine(`MCP: process started for "${server.id}" (pid ${proc.pid})`);
+  proc.stdin?.on("error", (error) => failStdin(serverId, entry, error));
+
+  proc.on("error", (error) => {
+    if (proc.pid === undefined) {
+      setStatus(serverId, generation, "Start failed");
+      recordError(serverId, generation, "spawn failed", error);
+      if (processes.get(serverId) === entry) processes.delete(serverId);
+      clearTimeout(entry.killTimer);
+      rejectPending(entry, new Error(`MCP server "${serverId}" failed to start`));
+    } else {
+      recordError(serverId, generation, "process error", error);
+    }
+  });
+
+  proc.once("exit", (code, signal) => {
+    const status = `Exited (code=${code}, signal=${signal})`;
+    setStatus(serverId, generation, status);
+    log.appendLine(`MCP: process "${serverId}" ${status.toLowerCase()}`);
+    if (processes.get(serverId) === entry) processes.delete(serverId);
+    clearTimeout(entry.killTimer);
+    entry.buffer = "";
+    rejectPending(entry, new Error(`Process exited with code ${code}`));
+  });
+
+  if (proc.pid !== undefined) {
+    setStatus(serverId, generation, `Started (pid ${proc.pid})`);
+    log.appendLine(`MCP: process started for "${serverId}" (pid ${proc.pid})`);
+  }
   return proc.pid;
 }
 
+/** @param {string} serverId @param {ProcessEntry} entry @param {NodeJS.Signals} signal */
+function signalProcess(serverId, entry, signal) {
+  setStatus(serverId, entry.generation, `Stopping (${signal} requested)`);
+  log.appendLine(`MCP: sending ${signal} to process "${serverId}"`);
+  try {
+    entry.process.kill(signal);
+  } catch (error) {
+    recordError(serverId, entry.generation, `failed to send ${signal}`, error);
+  }
+}
+
 /**
- * Stop a stdio MCP server process.
+ * Stop a stdio MCP server process without clearing its diagnostics.
  * @param {string} serverId
  */
 function stop(serverId) {
   const entry = processes.get(serverId);
   if (!entry) return;
-  log.appendLine(`MCP: stopping process "${serverId}"`);
-  entry.process.kill("SIGTERM");
-  // Force kill after 3s if the process has not exited yet.
-  // The entry is removed from the map immediately (so restarts work),
-  // so capture it in the closure instead of looking it up again.
-  setTimeout(() => {
-    const exited =
-      entry.process.exitCode !== null || entry.process.signalCode !== null;
-    if (!exited) {
-      log.appendLine(`MCP: process "${serverId}" did not exit within 3s, sending SIGKILL`);
-      entry.process.kill("SIGKILL");
+
+  // A restart can register a replacement before this child emits exit.
+  processes.delete(serverId);
+  entry.buffer = "";
+  rejectPending(entry, new Error(`MCP server "${serverId}" was stopped`));
+  entry.killTimer = setTimeout(() => {
+    if (entry.process.exitCode === null && entry.process.signalCode === null) {
+      signalProcess(serverId, entry, "SIGKILL");
     }
   }, 3000);
-  processes.delete(serverId);
+  entry.killTimer.unref?.();
+  signalProcess(serverId, entry, "SIGTERM");
 }
 
-/**
- * Stop all running stdio MCP processes.
- */
+/** Stop all running stdio MCP processes. */
 function stopAll() {
   for (const serverId of processes.keys()) {
     stop(serverId);
@@ -139,19 +229,59 @@ function sendRequest(serverId, method, params) {
   if (!entry) {
     return Promise.reject(new Error(`MCP server "${serverId}" is not running`));
   }
+  if (entry.stdinFailed) {
+    return Promise.reject(new Error(`MCP server "${serverId}" stdin write failed`));
+  }
 
   return new Promise((resolve, reject) => {
     const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
     const request = JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n";
-
     const timer = setTimeout(() => {
       entry.pending.delete(id);
       reject(new Error(`MCP request timeout for "${method}" on "${serverId}"`));
     }, REQUEST_TIMEOUT);
-
     entry.pending.set(id, { resolve, reject, timer });
-    entry.process.stdin?.write(request);
+
+    const stdin = entry.process.stdin;
+    if (!stdin?.writable) {
+      failStdin(serverId, entry, new Error("stdin is not writable"));
+      return;
+    }
+    try {
+      stdin.write(request, (error) => {
+        if (error) failStdin(serverId, entry, error);
+      });
+    } catch (error) {
+      failStdin(serverId, entry, error);
+    }
   });
+}
+
+/**
+ * Get plain-text diagnostics for a native read-only editor. May contain secrets;
+ * do not log this string or send it to the webview.
+ * @param {string} serverId
+ * @returns {string} - diagnostics for the latest attempt, or an empty string.
+ */
+function getDiagnostics(serverId) {
+  const record = diagnostics.get(serverId);
+  if (!record) return "";
+  const lines = [record.status];
+  if (record.error) lines.push(`Error: ${record.error}`);
+  if (record.stderr) {
+    lines.push("", record.truncated ? "Recent stderr (truncated):" : "Recent stderr:", record.stderr);
+  }
+  return stripVTControlCharacters(lines.join("\n"))
+    .replace(/\r\n?/g, "\n")
+    .replace(/\p{Cc}/gu, (char) => char === "\n" || char === "\t" ? char : "\uFFFD");
+}
+
+/**
+ * Delete a server's captured diagnostics. Late events cannot recreate the record.
+ * @param {string} serverId
+ */
+function clearDiagnostics(serverId) {
+  diagnostics.delete(serverId);
 }
 
 /**
@@ -172,4 +302,4 @@ function getRunningIds() {
   return Array.from(processes.keys()).filter(isRunning);
 }
 
-module.exports = { start, stop, stopAll, sendRequest, isRunning, getRunningIds };
+module.exports = { start, stop, stopAll, sendRequest, isRunning, getRunningIds, getDiagnostics, clearDiagnostics };

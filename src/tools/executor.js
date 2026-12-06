@@ -1,6 +1,7 @@
 const vscode = require("vscode");
 const path = require("path");
 const cp = require("child_process");
+const { MCP_DIAGNOSTICS_SCHEME } = require("../config/mcp-diagnostics-editor");
 
 /**
  * Execute a tool call and return its result as a string.
@@ -240,6 +241,7 @@ function getSelection() {
   if (!editor) return "No active editor.";
 
   const doc = editor.document;
+  if (doc.uri?.scheme === MCP_DIAGNOSTICS_SCHEME) return "MCP diagnostic documents cannot be shared with the model.";
   const sel = editor.selection;
 
   if (sel.isEmpty) {

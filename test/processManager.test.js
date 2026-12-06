@@ -9,25 +9,33 @@
  * intercept Module._load and hand out a minimal stub before requiring it.
  */
 const Module = require("node:module");
-const _originalLoad = Module._load;
-Module._load = function (request, parent, isMain) {
-  if (request === "vscode") {
-    return {
-      window: {
-        createOutputChannel: () => ({ appendLine() {} }),
-      },
-    };
-  }
-  return _originalLoad(request, parent, isMain);
-};
-
+const { spawn } = require("node:child_process");
+const { EventEmitter } = require("node:events");
+const { PassThrough } = require("node:stream");
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 
+const logLines = [];
+let spawnChild = spawn;
+const _originalLoad = Module._load;
+Module._load = function (request, parent, isMain) {
+  if (request === "vscode") {
+    return {
+      window: {
+        createOutputChannel: () => ({ appendLine: (line) => logLines.push(line) }),
+      },
+    };
+  }
+  if (request === "child_process") {
+    return { spawn: (...args) => spawnChild(...args) };
+  }
+  return _originalLoad(request, parent, isMain);
+};
 const pm = require("../src/mcp/processManager");
+Module._load = _originalLoad;
 
 // ── fixtures ────────────────────────────────────────────────
 // Real child processes are used so the tests exercise actual signal
@@ -229,4 +237,144 @@ test("stopAll terminates every running server", async (t) => {
 
 test("sendRequest rejects for a server that is not running", async () => {
   await assert.rejects(pm.sendRequest("ghost", "tools/list", {}), /not running/);
+});
+
+// Mock child events where exact ordering matters; keep the real lifecycle tests above.
+function fakeChild(pid) {
+  return Object.assign(new EventEmitter(), {
+    pid,
+    stdout: new PassThrough(),
+    stderr: new PassThrough(),
+    stdin: new PassThrough(),
+    exitCode: null,
+    signalCode: null,
+    killed: false,
+    kill() {
+      this.killed = true;
+      return true;
+    },
+  });
+}
+
+function mockSpawn(t, impl) {
+  spawnChild = impl;
+  logLines.length = 0;
+  t.after(() => { spawnChild = spawn; });
+}
+
+test("keeps a printable stderr tail through exit and does not log process output or args", async (t) => {
+  const child = fakeChild(101);
+  mockSpawn(t, () => child);
+  const id = "diagnostics";
+  pm.start({ id, command: "private-command", args: ["private-arg"] });
+  child.stderr.write("stale-prefix" + "x".repeat(20_000));
+  const utf8 = Buffer.from("é");
+  child.stderr.write(utf8.subarray(0, 1));
+  child.stderr.write(utf8.subarray(1));
+  child.stderr.write("\x1b[31mprivate-stderr\x1b[0m\r\n\0");
+  child.stdout.write("private-malformed-stdout\n");
+
+  let request;
+  child.stdin.on("data", (data) => { request = JSON.parse(data.toString()); });
+  const pending = pm.sendRequest(id, "tools/list", {});
+  child.stdout.write(JSON.stringify({ id: request.id, error: { code: -32603, message: "private-rpc-error" } }) + "\n");
+  await assert.rejects(pending, { message: /JSON-RPC error \(code -32603\)$/ });
+  assert.match(pm.getDiagnostics(id), /Started \(pid 101\)/);
+  child.emit("exit", 7, null);
+  child.stderr.write("final-stderr"); // exit can precede final stdio data
+
+  const text = pm.getDiagnostics(id);
+  assert.match(text, /Exited \(code=7, signal=null\)/);
+  assert.match(text, /Recent stderr \(truncated\)/);
+  assert.match(text, /éprivate-stderr\n\uFFFDfinal-stderr$/);
+  assert.doesNotMatch(text, /stale-prefix/);
+  assert.ok(!["\x1b", "\0", "\r"].some((char) => text.includes(char)));
+  assert.ok(text.split("Recent stderr (truncated):\n")[1].length <= 16_384);
+  assert.doesNotMatch(logLines.join("\n"), /private-|final-stderr/);
+  pm.clearDiagnostics(id);
+  assert.equal(pm.getDiagnostics(id), "");
+});
+
+test("stop retains diagnostics and late events cannot affect a replacement or undo a clear", async (t) => {
+  const oldChild = fakeChild(102);
+  const replacement = fakeChild(103);
+  const children = [oldChild, replacement];
+  mockSpawn(t, () => children.shift());
+  const server = { id: "restart", command: "fake" };
+  pm.start(server);
+  oldChild.stderr.write("original-stderr\n");
+  assert.equal(pm.start(server), undefined);
+
+  let oldWriteCallback;
+  t.mock.method(oldChild.stdin, "write", (_data, callback) => { oldWriteCallback = callback; });
+  const stopped = assert.rejects(pm.sendRequest(server.id, "tools/list", {}), /stopped/);
+  pm.stop(server.id);
+  assert.match(pm.getDiagnostics(server.id), /Stopping.*SIGTERM/);
+  assert.match(pm.getDiagnostics(server.id), /original-stderr/);
+  assert.equal(pm.start(server), 103);
+  replacement.stdin.on("data", (data) => {
+    const { id } = JSON.parse(data.toString());
+    replacement.stdout.write(JSON.stringify({ id, result: { tools: [] } }) + "\n");
+  });
+
+  oldWriteCallback(new Error("late-stdin-callback"));
+  oldChild.stdin.emit("error", new Error("late-stdin-error"));
+  oldChild.stderr.write("late-stderr");
+  oldChild.emit("exit", null, "SIGTERM");
+  await stopped;
+  assert.ok(pm.isRunning(server.id));
+  assert.deepEqual(await pm.sendRequest(server.id, "tools/list", {}), { tools: [] });
+  assert.match(pm.getDiagnostics(server.id), /Started \(pid 103\)/);
+  assert.doesNotMatch(pm.getDiagnostics(server.id), /original-stderr|late-|SIGTERM/);
+
+  replacement.stderr.write("new-stderr");
+  assert.match(pm.getDiagnostics(server.id), /new-stderr/);
+  pm.clearDiagnostics(server.id);
+  replacement.stderr.write("after-clear");
+  replacement.emit("exit", 0, null);
+  assert.equal(pm.getDiagnostics(server.id), "");
+});
+
+test("records synchronous and asynchronous spawn failures without leaking details into logs", async (t) => {
+  const failed = fakeChild(undefined);
+  const replacement = fakeChild(104);
+  mockSpawn(t, (command) => {
+    if (command === "invalid") throw new Error("private-spawn-argument");
+    return command === "missing" ? failed : replacement;
+  });
+  const id = "spawn-failure";
+  assert.equal(pm.start({ id, command: "invalid" }), undefined);
+  assert.equal(pm.isRunning(id), false);
+  assert.match(pm.getDiagnostics(id), /spawn failed: private-spawn-argument/);
+
+  assert.equal(pm.start({ id, command: "missing" }), undefined);
+  const pending = assert.rejects(pm.sendRequest(id, "tools/list", {}), { message: /failed to start$/ });
+  failed.emit("error", new Error("spawn ENOENT private-command-line"));
+  failed.emit("close", -2, null); // Node need not emit exit on spawn failure
+  await pending;
+  assert.equal(pm.isRunning(id), false);
+  assert.match(pm.getDiagnostics(id), /Start failed\nError: spawn failed: spawn ENOENT/);
+  assert.doesNotMatch(logLines.join("\n"), /private-/);
+  assert.equal(pm.start({ id, command: "works" }), 104);
+  replacement.emit("exit", 0, null);
+});
+
+test("stdin failure rejects pending requests and prevents more writes", async (t) => {
+  const child = fakeChild(105);
+  mockSpawn(t, () => child);
+  const id = "broken-stdin";
+  pm.start({ id, command: "fake" });
+  let writeCallback;
+  const write = t.mock.method(child.stdin, "write", (_data, callback) => { writeCallback = callback; });
+  const pending1 = assert.rejects(pm.sendRequest(id, "tools/list", {}), { message: /stdin write failed$/ });
+  const pending2 = assert.rejects(pm.sendRequest(id, "tools/list", {}), { message: /stdin write failed$/ });
+  const error = new Error("EPIPE private-write-detail");
+  writeCallback(error);
+  child.stdin.emit("error", error);
+  await Promise.all([pending1, pending2]);
+  await assert.rejects(pm.sendRequest(id, "tools/list", {}), /stdin write failed/);
+  assert.equal(write.mock.callCount(), 2);
+  assert.match(pm.getDiagnostics(id), /stdin write failed: EPIPE private-write-detail/);
+  assert.doesNotMatch(logLines.join("\n"), /private-write-detail/);
+  child.emit("exit", 1, null);
 });

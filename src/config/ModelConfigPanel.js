@@ -5,7 +5,84 @@ const Settings = require("./Settings");
 const { parseReasoningConfig } = require("./reasoning");
 const { parseRequestParameters } = require("../providers/request-parameters");
 const processManager = require("../mcp/processManager");
+const mcpClient = require("../mcp/client");
+const { createMcpDiagnosticsEditor } = require("./mcp-diagnostics-editor");
 const log = require("./log").get;
+
+/** @typedef {import('./Settings').McpServer} McpServer */
+/**
+ * @typedef {Partial<Omit<McpServer, 'id' | 'headers'>> & {
+ *   transport?: 'http' | 'stdio', headers?: Record<string, string | null>, clearHeaders?: boolean
+ * }} McpServerEdit
+ */
+/**
+ * @typedef {{ phase: 'loading' | 'ready' | 'error' | 'disabled' | 'idle',
+ *   tools?: { name: string, description: string }[], message?: string,
+ *   http?: { request: string, response: string }, hasDetails?: boolean }} McpDiscovery
+ */
+/** @typedef {{ diagnostics?: string }} McpAttempt */
+/**
+ * @typedef {{ panel: vscode.WebviewPanel, disposed: boolean, attempts: Map<string, McpAttempt>,
+ *   changes: Map<string, symbol>, editor: ReturnType<typeof createMcpDiagnosticsEditor> }} McpPanelState
+ */
+/** @typedef {{ dataChanged?: boolean, server?: McpServer, stopped?: boolean }} McpChangeResult */
+
+/** @param {McpServer} server */
+function mcpServerForWebview(server) {
+  const { id, name, enabled, command, args, url, headers } = server;
+  if (command) return { id, name, enabled, transport: "stdio", command, args };
+
+  let urlOrigin;
+  try {
+    const parsed = url && new URL(url);
+    if (parsed && (parsed.protocol === "http:" || parsed.protocol === "https:")) urlOrigin = parsed.origin;
+  } catch {
+    // Never use the original URL as a display fallback.
+  }
+  return { id, name, enabled, transport: "http", hasUrl: !!url, urlOrigin, headerNames: Object.keys(headers ?? {}) };
+}
+
+/**
+ * Apply write-only HTTP edits. Omitted/blank fields preserve the existing URL
+ * and header values only when the transport stays HTTP.
+ * @param {string} id
+ * @param {McpServerEdit} edit
+ * @param {McpServer} [previous]
+ * @returns {McpServer | undefined}
+ */
+function editedMcpServer(id, edit, previous) {
+  const transport = edit.transport ?? (edit.command ? "stdio" : edit.url?.trim() || !previous?.command ? "http" : "stdio");
+  const name = edit.name?.trim() ?? previous?.name;
+  if (!name) return;
+  /** @type {McpServer} */
+  const next = { id, name };
+  const enabled = edit.enabled ?? previous?.enabled;
+  if (typeof enabled === "boolean") next.enabled = enabled;
+
+  if (transport === "stdio") {
+    const existingStdio = previous?.command ? previous : undefined;
+    const command = edit.command?.trim() ?? existingStdio?.command;
+    if (!command) return;
+    next.command = command;
+    next.args = edit.args ?? existingStdio?.args ?? [];
+  } else if (transport === "http") {
+    const existingHttp = previous?.command ? undefined : previous;
+    const url = edit.url?.trim() || existingHttp?.url;
+    if (!url) return;
+    next.url = url;
+    /** @type {Map<string, [string, string]>} */
+    const headers = new Map(Object.entries(edit.clearHeaders ? {} : existingHttp?.headers ?? {})
+      .map(([key, value]) => [key.toLowerCase(), [key, value]]));
+    for (const [key, value] of Object.entries(edit.headers ?? {})) {
+      if (value === null) headers.delete(key.toLowerCase());
+      else if (typeof value === "string" && value.trim()) headers.set(key.toLowerCase(), [key, value]);
+    }
+    if (headers.size) next.headers = Object.fromEntries(headers.values());
+  } else {
+    return;
+  }
+  return next;
+}
 
 /**
  * Manages the CCE Settings webview panel — tabbed UI with
@@ -23,6 +100,9 @@ class ModelConfigPanel {
   static _listeners = new Set();
 
   static _modelChanges = Promise.resolve();
+
+  // Persisting one MCP server writes the whole list. Serialize the writes, not discovery.
+  static _mcpChanges = Promise.resolve();
 
   /**
    * Register a callback invoked after models or global reasoning defaults change.
@@ -108,6 +188,10 @@ class ModelConfigPanel {
     );
 
     ModelConfigPanel._panel = panel;
+    /** @type {McpPanelState} */
+    const mcp = {
+      panel, disposed: false, attempts: new Map(), changes: new Map(), editor: createMcpDiagnosticsEditor(),
+    };
 
     // Set the CCE icon on the tab
     panel.iconPath = vscode.Uri.joinPath(context.extensionUri, "resources", "icon.png");
@@ -159,25 +243,31 @@ class ModelConfigPanel {
           await Settings.setAgentsMdPath(msg.path);
           break;
         case "addMcpServer":
-          await ModelConfigPanel._addMcp(msg.server);
+          await ModelConfigPanel._changeMcp(mcp, ModelConfigPanel._uuid(), id => ModelConfigPanel._addMcp(id, msg.server));
           break;
         case "updateMcpServer":
-          await ModelConfigPanel._updateMcp(msg.serverId, msg.server);
+          await ModelConfigPanel._changeMcp(mcp, msg.serverId, id => ModelConfigPanel._updateMcp(id, msg.server));
           break;
         case "deleteMcpServer":
-          await ModelConfigPanel._deleteMcp(msg.serverId);
+          await ModelConfigPanel._changeMcp(mcp, msg.serverId, ModelConfigPanel._deleteMcp);
           break;
         case "setMcpEnabled":
-          await ModelConfigPanel._setMcpEnabled(msg.serverId, msg.enabled);
+          await ModelConfigPanel._changeMcp(mcp, msg.serverId, id => ModelConfigPanel._setMcpEnabled(id, msg.enabled));
           break;
         case "setMcpApprovalMode":
           await Settings.setMcpApprovalMode(msg.serverId, msg.mode);
           break;
         case "startMcpServer":
-          await ModelConfigPanel._startMcpServer(msg.serverId);
+          await ModelConfigPanel._changeMcp(mcp, msg.serverId, ModelConfigPanel._startMcpServer);
           break;
         case "stopMcpServer":
-          await ModelConfigPanel._stopMcpServer(msg.serverId);
+          await ModelConfigPanel._changeMcp(mcp, msg.serverId, ModelConfigPanel._stopMcpServer);
+          break;
+        case "refreshMcpTools":
+          await ModelConfigPanel._refreshMcpTools(mcp, msg.serverId);
+          break;
+        case "openMcpDiagnostics":
+          await ModelConfigPanel._openMcpDiagnostics(mcp, msg.serverId);
           break;
         case "deleteSession":
           await ModelConfigPanel._deleteSession(msg.sessionId, msg.scope);
@@ -201,7 +291,11 @@ class ModelConfigPanel {
     });
 
     panel.onDidDispose(() => {
-      ModelConfigPanel._panel = null;
+      mcp.disposed = true;
+      mcp.attempts.clear();
+      mcp.changes.clear();
+      mcp.editor.dispose();
+      if (ModelConfigPanel._panel === panel) ModelConfigPanel._panel = null;
     });
   }
 
@@ -244,10 +338,11 @@ class ModelConfigPanel {
   /**
    * Send settings using the existing protocol, optionally acknowledging a model save.
    * @param {{ saved?: boolean, error?: string }} [modelSave]
+   * @param {vscode.WebviewPanel | null} [panel]
    */
-  static _postData(modelSave) {
-    if (!ModelConfigPanel._panel) return;
-    ModelConfigPanel._panel.webview.postMessage({
+  static _postData(modelSave, panel = ModelConfigPanel._panel) {
+    if (!panel || ModelConfigPanel._panel !== panel) return;
+    panel.webview.postMessage({
       type: "dataLoaded",
       modelSave,
       models: Settings.getModels(),
@@ -261,7 +356,7 @@ class ModelConfigPanel {
       contextFlags: Settings.getContextFlags(),
       useAgentsMd: Settings.getUseAgentsMd(),
       agentsMdPath: Settings.getAgentsMdPath(),
-      mcpServers: Settings.getMcpServers(),
+      mcpServers: Settings.getMcpServers().map(mcpServerForWebview),
       sessions: Settings.getAllSessions(),
       sessionsMaxAge: Settings.getSessionsMaxAge(),
       compaction: Settings.getCompaction(),
@@ -426,96 +521,187 @@ class ModelConfigPanel {
     ModelConfigPanel._notifyChanged();
   }
 
-  /**
-   * @param {string} serverId
-   */
-  static async _deleteMcp(serverId) {
-    // Stop the process if running
-    processManager.stop(serverId);
-    let servers = Settings.getMcpServers();
-    servers = servers.filter((s) => s.id !== serverId);
-    await Settings.setMcpServers(servers);
-    // Drop any approval mode stored for the removed server
-    await Settings.clearMcpApprovalMode(serverId);
-    ModelConfigPanel._postData();
+  /** @param {McpPanelState} mcp @param {string} serverId @param {McpDiscovery} discovery */
+  static _postMcpDiscovery(mcp, serverId, discovery) {
+    if (!mcp.disposed) mcp.panel.webview.postMessage({ type: "mcpDiscovery", serverId, discovery });
   }
 
-  /**
-   * @param {import('./Settings').McpServer} server
-   */
-  static async _addMcp(server) {
-    const servers = Settings.getMcpServers();
-    const newServer = { ...server, id: ModelConfigPanel._uuid() };
-    servers.push(newServer);
-    await Settings.setMcpServers(servers);
-    // Auto-start if it's a stdio server and enabled
-    if (server.command && server.enabled !== false) {
-      processManager.start(newServer);
-    }
-    ModelConfigPanel._postData();
+  /** @param {McpPanelState} mcp @param {string} [serverId] */
+  static async _refreshMcpTools(mcp, serverId) {
+    if (mcp.disposed || (serverId !== undefined && typeof serverId !== "string")) return;
+    const servers = Settings.getMcpServers().filter(server => serverId === undefined || server.id === serverId);
+    await Promise.all(servers.map(server => ModelConfigPanel._discoverMcp(mcp, server)));
   }
 
-  /**
-   * @param {string} serverId
-   * @param {import('./Settings').McpServer} server
-   */
-  static async _updateMcp(serverId, server) {
-    // Stop existing process if running
-    processManager.stop(serverId);
-    const servers = Settings.getMcpServers();
-    const idx = servers.findIndex((s) => s.id === serverId);
-    if (idx === -1) return;
-    servers[idx] = { ...servers[idx], ...server };
-    await Settings.setMcpServers(servers);
-    // Auto-restart if it's a stdio server and enabled
-    if (server.command && servers[idx].enabled !== false) {
-      processManager.start(servers[idx]);
-    }
-    ModelConfigPanel._postData();
+  /** @param {McpServer} server */
+  static _stdioDiagnostics(server) {
+    if (!server.command) return;
+    const text = processManager.getDiagnostics?.(server.id);
+    return typeof text === "string" && text.trim() ? text : undefined;
   }
 
-  /**
-   * @param {string} serverId
-   * @param {boolean} enabled
-   */
-  static async _setMcpEnabled(serverId, enabled) {
-    const servers = Settings.getMcpServers();
-    const idx = servers.findIndex((s) => s.id === serverId);
-    if (idx === -1) return;
-    servers[idx].enabled = enabled;
-    await Settings.setMcpServers(servers);
-
-    if (servers[idx].command) {
-      if (enabled) {
-        processManager.start(servers[idx]);
-      } else {
-        processManager.stop(serverId);
-      }
-    }
-    ModelConfigPanel._postData();
-  }
-
-  /**
-   * @param {string} serverId
-   */
-  static async _startMcpServer(serverId) {
-    const servers = Settings.getMcpServers();
-    const server = servers.find((s) => s.id === serverId);
-    if (!server) return;
-    if (!server.command) {
-      vscode.window.showErrorMessage("CCE: Cannot start — this server has no command configured.");
+  /** @param {McpPanelState} mcp @param {McpServer} server */
+  static async _discoverMcp(mcp, server) {
+    const { id } = server;
+    if (mcp.disposed || mcp.changes.has(id)) return;
+    /** @type {McpAttempt} */
+    const attempt = {};
+    mcp.attempts.set(id, attempt);
+    const post = (/** @type {McpDiscovery} */ discovery) => ModelConfigPanel._postMcpDiscovery(mcp, id, discovery);
+    const isCurrent = () => !mcp.disposed && mcp.attempts.get(id) === attempt;
+    if (server.enabled === false) {
+      post({ phase: "disabled" });
       return;
     }
-    processManager.start(server);
-    ModelConfigPanel._postMcpStatus();
+    // A refresh does not start a stopped process. Start/enable does so explicitly.
+    if (server.command && !processManager.isRunning(id)) {
+      post({ phase: "idle", message: "Local process is not running.", hasDetails: !!ModelConfigPanel._stdioDiagnostics(server) });
+      return;
+    }
+    post({ phase: "loading" });
+    /** @type {McpDiscovery} */
+    let discovery;
+    try {
+      const tools = await mcpClient.discoverMcpTools(server, { captureDiagnostics: true });
+      if (!isCurrent()) return;
+      discovery = {
+        phase: "ready",
+        tools: tools.map(tool => ({ name: tool.name, description: tool.description ?? "" })),
+      };
+    } catch (error) {
+      if (!isCurrent()) return;
+      // Only the client's explicitly safe fields may leave the extension host.
+      const err = /** @type {{ userMessage?: string, httpPreview?: { request: string, response: string }, diagnostics?: string } | undefined} */ (error);
+      const { userMessage, httpPreview, diagnostics } = err ?? {};
+      if (typeof diagnostics === "string" && diagnostics.trim()) attempt.diagnostics = diagnostics;
+      discovery = { phase: "error", message: typeof userMessage === "string" && userMessage ? userMessage : "Could not discover MCP tools." };
+      if (typeof httpPreview?.request === "string" && typeof httpPreview.response === "string") {
+        discovery.http = { request: httpPreview.request, response: httpPreview.response };
+      }
+    }
+    discovery.hasDetails = !!(attempt.diagnostics || ModelConfigPanel._stdioDiagnostics(server));
+    post(discovery);
+  }
+
+  /** @param {McpPanelState} mcp @param {string} serverId */
+  static async _openMcpDiagnostics(mcp, serverId) {
+    const attempt = mcp.attempts.get(serverId);
+    const server = Settings.getMcpServers().find(s => s.id === serverId);
+    if (!attempt || !server || server.enabled === false) return;
+    try {
+      await mcp.editor.open(() => {
+        if (mcp.disposed || mcp.attempts.get(serverId) !== attempt) return;
+        const stdio = ModelConfigPanel._stdioDiagnostics(server);
+        return [attempt.diagnostics, stdio && `Stdio logs\n\n${stdio}`].filter(Boolean).join("\n\n") || undefined;
+      });
+    } catch {
+      if (!mcp.disposed) vscode.window.showErrorMessage("CCE: Could not open MCP diagnostics.");
+    }
   }
 
   /**
+   * Invalidate this server as soon as a change is received, even if a settings
+   * write is pending. Never include discovery in the serialized mutation queue.
+   * @param {McpPanelState} mcp
    * @param {string} serverId
+   * @param {(id: string) => Promise<McpChangeResult | undefined>} change
    */
-  static async _stopMcpServer(serverId) {
+  static async _changeMcp(mcp, serverId, change) {
+    if (mcp.disposed || typeof serverId !== "string") return;
+    const token = Symbol();
+    mcp.changes.set(serverId, token);
+    mcp.attempts.delete(serverId);
+    const pending = ModelConfigPanel._mcpChanges.then(() => change(serverId));
+    ModelConfigPanel._mcpChanges = pending.then(() => {}, () => {});
+    /** @type {McpChangeResult | undefined} */
+    let result;
+    try {
+      result = await pending;
+    } catch {
+      if (mcp.disposed) return;
+      vscode.window.showErrorMessage("CCE: Could not change the MCP server.");
+      ModelConfigPanel._postData(undefined, mcp.panel);
+    }
+    if (mcp.disposed) return;
+    if (result?.dataChanged) ModelConfigPanel._postData(undefined, mcp.panel);
+    else if (result) ModelConfigPanel._postMcpStatus();
+    if (mcp.changes.get(serverId) !== token) return;
+    mcp.changes.delete(serverId);
+    const server = result?.server;
+    if (server && !result?.stopped) {
+      await ModelConfigPanel._discoverMcp(mcp, server);
+    } else if (server || !result) {
+      if (server) mcp.attempts.set(serverId, {});
+      ModelConfigPanel._postMcpDiscovery(mcp, serverId, {
+        phase: server?.enabled === false ? "disabled" : "idle",
+        ...(result?.stopped ? { message: "Local process is not running." } : {}),
+        hasDetails: !!(server && server.enabled !== false && ModelConfigPanel._stdioDiagnostics(server)),
+      });
+    }
+  }
+
+  /** @param {string} serverId */
+  static async _deleteMcp(serverId) {
+    const servers = Settings.getMcpServers();
+    if (!servers.some(s => s.id === serverId)) return;
+    await Settings.setMcpServers(servers.filter(s => s.id !== serverId));
     processManager.stop(serverId);
-    ModelConfigPanel._postMcpStatus();
+    processManager.clearDiagnostics?.(serverId);
+    await Settings.clearMcpApprovalMode(serverId);
+    return { dataChanged: true };
+  }
+
+  /** @param {string} serverId @param {McpServerEdit} edit */
+  static async _addMcp(serverId, edit) {
+    const server = editedMcpServer(serverId, edit);
+    if (!server) throw new Error("Invalid MCP server configuration");
+    await Settings.setMcpServers([...Settings.getMcpServers(), server]);
+    if (server.command && server.enabled !== false) processManager.start(server);
+    return { dataChanged: true, server };
+  }
+
+  /** @param {string} serverId @param {McpServerEdit} edit */
+  static async _updateMcp(serverId, edit) {
+    const servers = Settings.getMcpServers();
+    const previous = servers.find(s => s.id === serverId);
+    if (!previous) return;
+    const server = editedMcpServer(serverId, edit, previous);
+    if (!server) throw new Error("Invalid MCP server configuration");
+    await Settings.setMcpServers(servers.map(s => s.id === serverId ? server : s));
+    if (previous.command) processManager.stop(serverId);
+    if (server.command && server.enabled !== false) processManager.start(server);
+    return { dataChanged: true, server };
+  }
+
+  /** @param {string} serverId @param {boolean} enabled */
+  static async _setMcpEnabled(serverId, enabled) {
+    const servers = Settings.getMcpServers();
+    const previous = servers.find(s => s.id === serverId);
+    if (!previous || typeof enabled !== "boolean") return;
+    const server = { ...previous, enabled };
+    await Settings.setMcpServers(servers.map(s => s.id === serverId ? server : s));
+    if (server.command) {
+      if (enabled) processManager.start(server);
+      else processManager.stop(serverId);
+    }
+    return { dataChanged: true, server };
+  }
+
+  /** @param {string} serverId */
+  static async _startMcpServer(serverId) {
+    const server = Settings.getMcpServers().find(s => s.id === serverId);
+    if (!server) return;
+    if (!server.command || server.enabled === false) throw new Error("MCP server is not an enabled stdio server");
+    processManager.start(server);
+    return { server };
+  }
+
+  /** @param {string} serverId */
+  static async _stopMcpServer(serverId) {
+    const server = Settings.getMcpServers().find(s => s.id === serverId);
+    if (!server) return;
+    processManager.stop(serverId);
+    return { server, stopped: true };
   }
 
   /** @param {string} sessionId @param {"global"|"workspace"} scope */

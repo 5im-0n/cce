@@ -62,6 +62,14 @@ function createFixture(t, lines = makeLines(2600)) {
   return { root, filePath, lines, vscodeStub, executeToolCall: loadExecutor(vscodeStub) };
 }
 
+test("get_selection does not read the private MCP diagnostics document", async () => {
+  const execute = loadExecutor({ workspace: {}, window: { activeTextEditor: {
+    document: { uri: { scheme: "cce-mcp-diagnostics" }, getText: () => assert.fail("must not read diagnostics") },
+    selection: { isEmpty: false },
+  } } });
+  assert.match(await execute("get_selection", {}), /cannot be shared with the model/);
+});
+
 /** Marker that starts the trailing "you did not see the rest" line. */
 const UNREAD_FOOTER = "[End of returned range:";
 

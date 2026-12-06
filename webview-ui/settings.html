@@ -277,6 +277,37 @@
     }
     .header-row button:hover { opacity: 1; }
 
+    .mcp-diagnostics {
+      margin-top: 24px;
+      padding-top: 16px;
+      border-top: 1px solid var(--vscode-sideBarSectionHeader-border);
+    }
+    .mcp-diagnostic {
+      margin-bottom: 8px;
+      padding: 12px;
+      border-radius: 6px;
+      background: var(--vscode-textBlockQuote-background);
+      font-size: 12px;
+      overflow-wrap: anywhere;
+    }
+    .mcp-diagnostic-title { font-size: 13px; font-weight: 600; }
+    .mcp-diagnostic-status { margin-inline-start: 8px; color: var(--vscode-descriptionForeground); }
+    .mcp-diagnostic-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+    .mcp-diagnostic-actions button:disabled { opacity: 0.6; cursor: default; }
+    .mcp-diagnostic-error { margin-top: 8px; }
+    .mcp-diagnostic-status.error, .mcp-diagnostic-error { color: var(--vscode-errorForeground); }
+    .mcp-diagnostic ul { padding-left: 20px; }
+    .mcp-diagnostic li, .mcp-diagnostic details, .mcp-diagnostic pre { margin-top: 6px; }
+    .mcp-diagnostic summary { cursor: pointer; }
+    .mcp-diagnostic pre {
+      max-height: 240px;
+      overflow: auto;
+      padding: 8px;
+      background: var(--vscode-editor-background);
+      font-family: var(--vscode-editor-font-family, monospace);
+      white-space: pre-wrap;
+    }
+
     .tool-item {
       display: flex;
       align-items: flex-start;
@@ -606,6 +637,11 @@
       <button class="btn-primary" id="mcpSaveBtn">Add Server</button>
       <button class="btn-secondary" id="mcpCancelBtn" style="display:none">Cancel</button>
     </div>
+    <section class="mcp-diagnostics" aria-labelledby="mcpDiagnosticsTitle">
+      <h3 id="mcpDiagnosticsTitle">Diagnostics</h3>
+      <p class="empty-hint" id="mcpDiagnosticsEmpty">No MCP servers configured.</p>
+      <div id="mcpDiagnosticsList"></div>
+    </section>
   </section>
 
   <!-- ── Sessions tab ── -->
@@ -639,10 +675,12 @@
     tabBtns.forEach(function (btn) {
       btn.addEventListener('click', function () {
         var tab = btn.dataset.tab;
+        var enteringMcp = tab === 'mcp' && !btn.classList.contains('active');
         tabBtns.forEach(function (b) { b.classList.remove('active'); });
         btn.classList.add('active');
         tabContents.forEach(function (c) { c.classList.remove('active'); });
         document.getElementById('tab-' + tab).classList.add('active');
+        if (enteringMcp) vscode.postMessage({ type: 'refreshMcpTools' });
       });
     });
 
@@ -1141,6 +1179,133 @@
 
     // Track process statuses (id -> { running: bool })
     var mcpStatuses = {};
+    var mcpDiagnosticsList = document.getElementById('mcpDiagnosticsList');
+    var mcpDiagnosticsEmpty = document.getElementById('mcpDiagnosticsEmpty');
+    var mcpDiagnosticRows = new Map();
+    // A discovery update for a newly added server may precede its settings snapshot.
+    var pendingMcpDiscovery = new Map();
+
+    function appendDiagnosticText(parent, tag, text) {
+      var el = document.createElement(tag);
+      el.textContent = text;
+      parent.appendChild(el);
+      return el;
+    }
+
+    function createMcpDiagnosticRow(serverId) {
+      var card = document.createElement('details');
+      card.className = 'mcp-diagnostic';
+      card.open = false;
+      var summary = appendDiagnosticText(card, 'summary', '');
+      var title = appendDiagnosticText(summary, 'span', '');
+      title.className = 'mcp-diagnostic-title';
+      var status = appendDiagnosticText(summary, 'span', '');
+      status.setAttribute('role', 'status');
+      var actions = document.createElement('div');
+      actions.className = 'mcp-diagnostic-actions';
+      card.appendChild(actions);
+      var refresh = appendDiagnosticText(actions, 'button', 'Refresh');
+      var full = appendDiagnosticText(actions, 'button', 'Open full diagnostics');
+      refresh.type = full.type = 'button';
+      refresh.className = full.className = 'btn-secondary';
+      refresh.addEventListener('click', function () {
+        vscode.postMessage({ type: 'refreshMcpTools', serverId: serverId });
+      });
+      full.addEventListener('click', function () {
+        // The host confirms sensitive exposure and opens the read-only editor.
+        vscode.postMessage({ type: 'openMcpDiagnostics', serverId: serverId });
+      });
+      var result = document.createElement('div');
+      card.appendChild(result);
+      return { card: card, title: title, refresh: refresh, full: full, status: status, result: result, discovery: null };
+    }
+
+    /** Render only this server, using the host's safe message and redacted HTTP preview. */
+    function renderMcpDiagnostic(row) {
+      var discovery = row.discovery || { phase: 'idle' };
+      if (!row.enabled && discovery.phase !== 'disabled') discovery = { phase: 'disabled' };
+      var phase = discovery.phase;
+      row.refresh.disabled = phase === 'loading' || phase === 'disabled';
+      row.full.hidden = discovery.hasDetails !== true;
+      row.status.className = 'mcp-diagnostic-status' + (phase === 'error' ? ' error' : '');
+      var previousDetails = row.result.querySelector('details');
+      var wasOpen = previousDetails && previousDetails.open;
+      row.result.replaceChildren();
+
+      if (phase === 'disabled') {
+        row.status.textContent = 'Disabled.';
+      } else if (phase === 'loading') {
+        row.status.textContent = 'Discovering tools…';
+      } else if (phase === 'ready') {
+        var tools = discovery.tools || [];
+        row.status.textContent = tools.length ? tools.length + (tools.length === 1 ? ' tool' : ' tools') : 'Ready — no tools reported.';
+        if (tools.length) {
+          var list = document.createElement('ul');
+          tools.forEach(function (tool) {
+            var item = appendDiagnosticText(list, 'li', '');
+            appendDiagnosticText(item, 'strong', tool.name);
+            if (tool.description) appendDiagnosticText(item, 'div', tool.description);
+          });
+          row.result.appendChild(list);
+        }
+      } else if (phase === 'error') {
+        row.status.textContent = 'Error';
+        appendDiagnosticText(row.result, 'p', discovery.message || 'Could not discover tools.').className = 'mcp-diagnostic-error';
+        var http = discovery.http;
+        if (http && (http.request || http.response)) {
+          var details = document.createElement('details');
+          details.open = !!wasOpen;
+          appendDiagnosticText(details, 'summary', 'Redacted HTTP request and response');
+          if (http.request) {
+            appendDiagnosticText(details, 'h5', 'Request');
+            appendDiagnosticText(details, 'pre', http.request);
+          }
+          if (http.response) {
+            appendDiagnosticText(details, 'h5', 'Response');
+            appendDiagnosticText(details, 'pre', http.response);
+          }
+          row.result.appendChild(details);
+        }
+      } else {
+        row.status.textContent = discovery.message || 'Not yet checked.';
+      }
+    }
+
+    /** Keep cards for unchanged servers and drop data for servers no longer configured. */
+    function reconcileMcpDiagnostics(servers) {
+      var ids = new Set(servers.map(function (server) { return server.id; }));
+      mcpDiagnosticRows.forEach(function (row, id) {
+        if (!ids.has(id)) {
+          row.card.remove();
+          mcpDiagnosticRows.delete(id);
+        }
+      });
+      mcpDiagnosticsEmpty.hidden = servers.length > 0;
+      var next = mcpDiagnosticsList.firstChild;
+      servers.forEach(function (server) {
+        var row = mcpDiagnosticRows.get(server.id);
+        var enabled = server.enabled !== false;
+        if (!row) {
+          row = createMcpDiagnosticRow(server.id);
+          row.discovery = pendingMcpDiscovery.get(server.id);
+          mcpDiagnosticRows.set(server.id, row);
+        } else if (row.enabled !== enabled && row.discovery) {
+          // Keep a host update that already reflects the new enabled state.
+          var discoveryEnabled = row.discovery.phase !== 'disabled';
+          if (discoveryEnabled !== enabled) row.discovery = null;
+        }
+        row.title.textContent = server.name;
+        row.refresh.setAttribute('aria-label', 'Refresh diagnostics for ' + server.name);
+        row.full.setAttribute('aria-label', 'Open full diagnostics for ' + server.name);
+        if (row.enabled !== enabled) {
+          row.enabled = enabled;
+          renderMcpDiagnostic(row);
+        }
+        if (row.card !== next) mcpDiagnosticsList.insertBefore(row.card, next);
+        next = row.card.nextSibling;
+      });
+      pendingMcpDiscovery.clear();
+    }
 
     // Toggle form fields based on type
     mcpTypeEl.addEventListener('change', function() {
@@ -1157,32 +1322,40 @@
       }
     });
 
+    var savedMcpHeaderNames = [];
+    var hasSavedMcpUrl = false;
+
     function getHeaderRows() {
       var rows = mcpHeadersEl.querySelectorAll('.header-row');
-      var headers = {};
+      var headers = Object.create(null);
+      var kept = new Set();
       rows.forEach(function(r) {
         var key = r.querySelector('.hk').value.trim();
         var val = r.querySelector('.hv').value.trim();
-        if (key) headers[key] = val;
+        if (!key) return;
+        if (val || r.dataset.saved === 'true') kept.add(key.toLowerCase());
+        if (val) headers[key] = val;
+      });
+      savedMcpHeaderNames.forEach(function(key) {
+        if (!kept.has(key.toLowerCase())) headers[key] = null;
       });
       return headers;
     }
 
-    function setHeaderRows(headers) {
+    function setHeaderRows(names) {
       mcpHeadersEl.innerHTML = '';
-      headers = headers || {};
-      Object.keys(headers).forEach(function(k) {
-        addHeaderRow(k, headers[k]);
-      });
-      if (Object.keys(headers).length === 0) addHeaderRow('', '');
+      savedMcpHeaderNames = names;
+      names.forEach(function(key) { addHeaderRow(key); });
+      if (!names.length) addHeaderRow('');
     }
 
-    function addHeaderRow(key, val) {
+    function addHeaderRow(key) {
       var row = document.createElement('div');
       row.className = 'header-row';
+      row.dataset.saved = key ? 'true' : 'false';
       row.innerHTML =
-        '<input class="hk" placeholder="Header name" value="' + esc(key || '') + '">' +
-        '<input class="hv" placeholder="Value" value="' + esc(val || '') + '">' +
+        '<input class="hk" placeholder="Header name" value="' + esc(key || '') + '"' + (key ? ' readonly' : '') + '>' +
+        '<input type="password" class="hv" placeholder="' + (key ? 'Leave blank to keep value' : 'Value') + '" autocomplete="off">' +
         '<button title="Remove">&times;</button>';
       row.querySelector('button').addEventListener('click', function() { row.remove(); });
       mcpHeadersEl.appendChild(row);
@@ -1197,12 +1370,12 @@
         var isStdio = !!(s.command);
         var typeLabel = isStdio ? 'Local Process' : 'HTTP';
         var detail = isStdio
-          ? esc(s.command) + (s.args && s.args.length ? ' ' + esc(s.args.join(' ')) : '')
-          : esc(s.url || '') + ' — Headers: ' + (Object.keys(s.headers || {}).join(', ') || 'none');
+          ? s.command + (s.args && s.args.length ? ' ' + s.args.join(' ') : '')
+          : (s.urlOrigin || (s.hasUrl ? 'URL configured' : 'No URL')) + ' — Headers: ' + ((s.headerNames || []).join(', ') || 'none');
         var checked = s.enabled !== false ? ' checked' : '';
         var status = mcpStatuses[s.id];
         var isRunning = status && status.running;
-        var statusDot = isRunning
+        var statusDot = !isStdio ? '' : isRunning
           ? '<span class="status-dot running" title="Running"></span>'
           : '<span class="status-dot stopped" title="Stopped"></span>';
         var approvalMode = (window._lastMcpApprovalModes || {})[s.id] || 'ask';
@@ -1251,10 +1424,12 @@
             mcpTypeEl.value = srv.command ? 'stdio' : 'http';
             mcpTypeEl.dispatchEvent(new Event('change'));
             mcpNameEl.value = srv.name;
-            mcpUrlEl.value = srv.url || '';
+            mcpUrlEl.value = '';
+            hasSavedMcpUrl = srv.hasUrl === true;
+            mcpUrlEl.placeholder = hasSavedMcpUrl ? 'Leave blank to keep the current URL' : 'https://mcp.example.com';
             mcpCommandEl.value = srv.command || '';
             mcpArgsEl.value = (srv.args || []).join(' ');
-            setHeaderRows(srv.headers || {});
+            setHeaderRows(srv.headerNames || []);
           }
         });
       });
@@ -1308,10 +1483,12 @@
       mcpUrlEl.value = '';
       mcpCommandEl.value = '';
       mcpArgsEl.value = '';
-      setHeaderRows({});
+      hasSavedMcpUrl = false;
+      mcpUrlEl.placeholder = 'https://mcp.example.com';
+      setHeaderRows([]);
     }
 
-    addHeaderBtn.addEventListener('click', function() { addHeaderRow('', ''); });
+    addHeaderBtn.addEventListener('click', function() { addHeaderRow(''); });
     mcpCancelBtn.addEventListener('click', resetMcpForm);
 
     mcpSaveBtn.addEventListener('click', function() {
@@ -1319,14 +1496,14 @@
       var type = mcpTypeEl.value;
       if (!name) return;
 
-      var server = { name: name };
+      var server = { name: name, transport: type };
       if (type === 'stdio') {
         server.command = mcpCommandEl.value.trim();
         server.args = mcpArgsEl.value.trim().split(/\s+/).filter(Boolean);
         if (!server.command) return;
       } else {
         server.url = mcpUrlEl.value.trim();
-        if (!server.url) return;
+        if (!server.url && !hasSavedMcpUrl) return;
         server.headers = getHeaderRows();
       }
 
@@ -1420,7 +1597,8 @@
         renderToolToggles(msg.toolSettings || {}, msg.toolApprovalModes || {});
         maxSimultaneousAgentsEl.value = msg.maxSimultaneousAgents || 3;
         autoCloseAgentsEl.checked = msg.autoCloseAgents === true;
-        renderMcpList(msg.mcpServers || []);
+        renderMcpList(window._lastMcpServers);
+        reconcileMcpDiagnostics(window._lastMcpServers);
         renderSessionList(msg.sessions || []);
         sessionsMaxAgeEl.value = msg.sessionsMaxAge || 0;
         var comp = msg.compaction || {};
@@ -1443,6 +1621,16 @@
       }
       if (msg.type === 'modelsChanged') {
         renderModelList(msg.models);
+      }
+      if (msg.type === 'mcpDiscovery') {
+        if (typeof msg.serverId !== 'string' || !msg.discovery) return;
+        var row = mcpDiagnosticRows.get(msg.serverId);
+        if (row) {
+          row.discovery = msg.discovery;
+          renderMcpDiagnostic(row);
+        } else {
+          pendingMcpDiscovery.set(msg.serverId, msg.discovery);
+        }
       }
       if (msg.type === 'mcpStatus') {
         mcpStatuses = msg.statuses || {};
