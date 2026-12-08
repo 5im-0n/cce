@@ -72,6 +72,37 @@ test("Responses overrides generated effort unchanged and preserves summary and c
   assert.equal(result.text, "Hello");
 });
 
+test("Responses preserves optional MCP arguments by opting out of strict mode", async (t) => {
+  const requests = captureRequests(t);
+  const parameters = {
+    type: "object",
+    properties: {
+      from_month: { type: "string" },
+      to_month: { type: "string" },
+      person_id: { type: "integer", minimum: 1 },
+      project_id: { type: "integer", minimum: 1 },
+      scenario_id: { type: "integer", minimum: 1 },
+    },
+    required: ["from_month", "to_month"],
+    additionalProperties: false,
+  };
+  const mcpTool = { type: "function", function: {
+    name: "mcp__pmanager__get_plan", description: "Read the plan", parameters,
+  } };
+
+  await openai.chat(messages, "model", "https://api.example.com/v1", "", () => {},
+    undefined, [mcpTool], undefined, "high");
+  await openai.chat(messages, "model", "https://api.example.com/v1", "", () => {},
+    undefined, [mcpTool], undefined, "off");
+
+  assert.ok(requests[0].url.endsWith("/responses"));
+  assert.deepEqual(requests[0].body.tools, [{ type: "function", ...mcpTool.function, strict: false }]);
+  assert.deepEqual(requests[0].body.tools[0].parameters.required, ["from_month", "to_month"]);
+  assert.ok(requests[1].url.endsWith("/chat/completions"));
+  assert.deepEqual(requests[1].body.tools, [mcpTool]);
+  assert.equal(Object.hasOwn(mcpTool.function, "strict"), false);
+});
+
 test("Anthropic accepts custom thinking and max_tokens after constructing Messages body", async (t) => {
   const requests = captureRequests(t, [{ type: "content_block_delta", delta: { type: "text_delta", text: "Hello" } }]);
   const parameters = { thinking: { type: "enabled", budget_tokens: 6000 }, max_tokens: 8192, output_config: { effort: "custom" } };
