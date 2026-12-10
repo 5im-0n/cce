@@ -50,6 +50,7 @@ const model = {
  * @param {(options: any) => Promise<string>} [options.runAgent] - Host agent runner.
  */
 function setupController(options) {
+  const sessions = [];
   const settings = {
     getModels: () => [model],
     getDefaultModel: () => model.id,
@@ -60,10 +61,13 @@ function setupController(options) {
     getContextFlags: () => ({ includeDate: false, includeOS: false, includeRegion: false }),
     getToolSettings: () => ({}),
     getCompaction: () => options.compaction || { mode: "off", threshold: 300000, keepTurns: 10 },
-    getSessions: () => [],
+    getSessions: () => sessions,
     getCurrentSessionId: () => "",
     setCurrentSessionId: () => {},
-    mutateSessions: async () => [],
+    mutateSessions: async (fn) => {
+      fn(sessions);
+      return sessions;
+    },
     getToolApprovalModes: () => ({}),
     getMcpApprovalModes: () => ({}),
     getMcpServers: () => [],
@@ -74,9 +78,8 @@ function setupController(options) {
     [file("src/config/Settings.js")]: settings,
     [file("src/config/log.js")]: { get: () => ({ appendLine() {} }) },
     [file("src/config/sessionStore.js")]: {
+      ...require("../src/config/sessionStore"),
       newSessionId: () => "session-1",
-      withoutEmptySessions: (sessions) => sessions,
-      titleFromConversation: () => "Chat",
     },
     [file("src/providers/registry.js")]: { getProvider: () => options.provider },
     [file("src/tools/definitions.js")]: { getEnabledDefinitions: () => [] },
@@ -120,7 +123,7 @@ function setupController(options) {
       onSessionTaken: () => {},
       onSessionReleased: () => {},
       onSessionsChanged: () => {},
-      onSessionDeleted: () => {},
+      onSessionsDeleted: () => {},
       onTitleChanged: () => {},
       onMessage: () => {},
       activity: { start: () => {}, end: () => {}, warningsFor: () => [] },
@@ -130,7 +133,7 @@ function setupController(options) {
     },
   });
 
-  return { controller };
+  return { controller, sessions };
 }
 
 /** Verify the selected model's parameters and connection fields reach the provider. */
@@ -233,10 +236,12 @@ test("the agent tool delegates to the host instead of running sub-agents here", 
       return { text: "Finished" };
     },
   };
-  const { controller } = setupController({
+  let parentAtSpawn;
+  const { controller, sessions } = setupController({
     provider,
     runAgent: async (agentOptions) => {
       hostCalls.push(agentOptions);
+      parentAtSpawn = sessions.map((s) => ({ id: s.id, roles: s.messages.map((m) => m.role) }));
       return "Agent 1 result:\nA";
     },
   });
@@ -244,6 +249,9 @@ test("the agent tool delegates to the host instead of running sub-agents here", 
 
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(hostCalls.length, 1, "the host owns the run");
+  assert.equal(hostCalls[0].parentSessionId, controller.getSessionId());
+  assert.deepEqual(parentAtSpawn, [{ id: controller.getSessionId(), roles: ["user"] }],
+    "the parent is saved before the agent starts, without the unfinished tool round");
   assert.deepEqual(hostCalls[0].tasks, ["Read A", "Read B"]);
   assert.equal(hostCalls[0].modelConfig, model);
   assert.equal(hostCalls[0].reasoningEffort, "high");

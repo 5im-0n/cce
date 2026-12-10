@@ -162,6 +162,27 @@
     .card-actions button:hover { opacity: 1; background: var(--vscode-toolbar-hoverBackground); }
     .card-actions button:disabled { opacity: 0.2; cursor: default; }
     .card-actions button:disabled:hover { opacity: 0.2; background: none; }
+
+    #sessionList .session-tree { list-style: none; }
+    #sessionList .session-children {
+      margin-inline-start: 16px;
+      padding-inline-start: 8px;
+      border-inline-start: 1px solid var(--vscode-sideBarSectionHeader-border);
+    }
+    #sessionList .session-toggle, #sessionList .session-toggle-spacer { flex: 0 0 22px; }
+    #sessionList .session-toggle {
+      padding: 2px;
+      background: none;
+      color: inherit;
+    }
+    #sessionList .session-toggle:hover { background: var(--vscode-toolbar-hoverBackground); }
+    #sessionList .session-toggle::before { content: '\25B8'; display: inline-block; }
+    #sessionList .session-toggle[aria-expanded="true"]::before { transform: rotate(90deg); }
+    #sessionList button:focus-visible { outline: 1px solid var(--vscode-focusBorder); opacity: 1; }
+    #sessionList .session-delete-branch {
+      color: var(--vscode-editorWarning-foreground, #cca700);
+      opacity: 1;
+    }
     .empty-hint {
       font-size: 12px;
       color: var(--vscode-descriptionForeground);
@@ -1526,6 +1547,7 @@
 
     // ── Sessions tab ──
     var sessionListEl = document.getElementById('sessionList');
+    var expandedSessions = new Set();
     var sessionsMaxAgeEl = document.getElementById('sessionsMaxAge');
     var deleteExpiredBtn = document.getElementById('deleteExpiredBtn');
 
@@ -1554,29 +1576,70 @@
       return month + ' month' + (month > 1 ? 's' : '') + ' ago';
     }
 
+    /** Render the host's session tree, treating legacy rows without children as leaves. */
     function renderSessionList(sessions) {
       if (!sessions || sessions.length === 0) {
+        expandedSessions.clear();
         sessionListEl.innerHTML = '<div class="empty-hint">No saved sessions.</div>';
         return;
       }
-      sessionListEl.innerHTML = sessions.map(function (s) {
+      var activeElement = document.activeElement;
+      var focusedKey = sessionListEl.contains(activeElement) && activeElement.matches('.session-toggle')
+        ? activeElement.dataset.key : null;
+      var nextExpanded = new Set();
+
+      function renderNode(s, isChild) {
+        var children = Array.isArray(s.children) ? s.children : [];
+        var hasChildren = children.length > 0;
+        // Workspace and global sessions can have the same ID.
+        var key = JSON.stringify([s.scope, s.id]);
+        var expanded = hasChildren && expandedSessions.has(key);
+        if (expanded) nextExpanded.add(key);
+        var title = s.title || 'Untitled';
         var scopeBadge = s.scope === 'global'
           ? '<span class="type-badge" title="Stored globally (all workspaces)">\uD83C\uDF10 Global</span>'
           : '<span class="type-badge" title="Stored in this workspace only">\uD83D\uDCC1 Workspace</span>';
+        var agentBadge = isChild || s.parentSessionId ? '<span class="type-badge">Agent</span>' : '';
         var msgCount = (s.messages || []).length;
-        return '<div class="model-card">' +
+        var deleteLabel = 'Delete ' + title + (hasChildren ? ' and its descendant agent sessions' : '');
+        var disclosure = hasChildren
+          ? '<button type="button" class="session-toggle" data-key="' + esc(key) + '" aria-expanded="' + expanded +
+            '" aria-label="' + esc('Agent sessions for ' + title) + '"></button>'
+          : '<span class="session-toggle-spacer" aria-hidden="true"></span>';
+        return '<li><div class="model-card">' + disclosure +
           '<div class="info">' +
-            '<div class="name">' + esc(s.title || 'Untitled') + ' ' + scopeBadge + '</div>' +
+            '<div class="name">' + esc(title) + ' ' + scopeBadge + agentBadge + '</div>' +
             '<div class="detail">' + msgCount + ' message' + (msgCount !== 1 ? 's' : '') + ' \u00B7 Updated ' + timeAgo(s.updatedAt) + '</div>' +
           '</div>' +
           '<div class="card-actions">' +
-            '<button class="del-btn" data-id="' + esc(s.id) + '" data-scope="' + esc(s.scope) + '" title="Delete">' +
+            '<button type="button" class="del-btn' + (hasChildren ? ' session-delete-branch' : '') +
+              '" data-id="' + esc(s.id) + '" data-scope="' + esc(s.scope) + '" title="' + esc(deleteLabel) +
+              '" aria-label="' + esc(deleteLabel) + '">' +
+              (hasChildren ? '<span aria-hidden="true">&#9888; </span>' : '') +
               '<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor"><path fill-rule="evenodd" d="M6.5 1.75a.25.25 0 0 1 .25-.25h2.5a.25.25 0 0 1 .25.25V3h-3V1.75zM4.75 3a.75.75 0 0 0-.74.873l1 10.5A.75.75 0 0 0 5.75 15h4.5a.75.75 0 0 0 .74-.627l1-10.5A.75.75 0 0 0 11.25 3H4.75zM3.22 3.22a.75.75 0 0 1 .53-.22h8.5a.75.75 0 0 1 0 1.5h-.53l-.98 10.27a2.25 2.25 0 0 1-2.22 1.98h-2.04a2.25 2.25 0 0 1-2.22-1.98l-.98-10.27h-.53a.75.75 0 0 1-.75-.75.75.75 0 0 1 .22-.53zM6 5.75a.75.75 0 0 1 .75.75v6.5a.75.75 0 0 1-1.5 0v-6.5A.75.75 0 0 1 6 5.75zm4 0a.75.75 0 0 1 .75.75v6.5a.75.75 0 0 1-1.5 0v-6.5A.75.75 0 0 1 10 5.75z" clip-rule="evenodd"/></svg>' +
             '</button>' +
           '</div>' +
-        '</div>';
-      }).join('');
+        '</div>' + (hasChildren ? renderTree(children, true, !expanded) : '') + '</li>';
+      }
 
+      function renderTree(nodes, nested, hidden) {
+        return '<ul role="list" class="session-tree' + (nested ? ' session-children' : '') + '"' +
+          (hidden ? ' hidden' : '') + '>' + nodes.map(function (s) { return renderNode(s, nested); }).join('') + '</ul>';
+      }
+
+      sessionListEl.innerHTML = renderTree(sessions, false, false);
+      expandedSessions = nextExpanded;
+      sessionListEl.querySelectorAll('.session-toggle').forEach(function (btn) {
+        var key = btn.dataset.key;
+        btn.addEventListener('click', function () {
+          var expanded = !expandedSessions.has(key);
+          if (expanded) expandedSessions.add(key);
+          else expandedSessions.delete(key);
+          btn.setAttribute('aria-expanded', String(expanded));
+          btn.parentElement.nextElementSibling.hidden = !expanded;
+        });
+        if (key === focusedKey) btn.focus({ preventScroll: true });
+      });
       sessionListEl.querySelectorAll('.del-btn').forEach(function (btn) {
         btn.addEventListener('click', function () {
           vscode.postMessage({ type: 'deleteSession', sessionId: btn.dataset.id, scope: btn.dataset.scope });

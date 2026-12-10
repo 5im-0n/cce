@@ -43,10 +43,13 @@ test.after(() => {
  * @param {Array<any>} options.sessions - Stored sessions (mutated by saves).
  * @param {Array<string>} [options.ownedElsewhere] - Sessions other chats show.
  * @param {string} [options.openSessionId] - Session this chat opens on start.
+ * @param {string} [options.parentSessionId] - Parent of a newly spawned agent.
+ * @param {() => Promise<object>} [options.chat] - Stub model response.
  */
 function setup(options) {
   const sessions = options.sessions || [];
   const posted = [];
+  const deletions = [];
   const reveals = [];
   /** @type {Array<string>} */
   const released = [];
@@ -71,12 +74,19 @@ function setup(options) {
         fn(sessions);
         return sessions;
       },
+      deleteSession: async (id) => {
+        const { collectSessionSubtreeIds } = require("../src/config/sessionStore");
+        const deleted = collectSessionSubtreeIds(sessions, [id]);
+        const kept = sessions.filter((s) => !deleted.has(s.id));
+        sessions.splice(0, sessions.length, ...kept);
+        return [...deleted];
+      },
       getToolApprovalModes: () => ({}),
       getMcpApprovalModes: () => ({}),
       getMcpServers: () => [],
     },
     [file("src/config/log.js")]: { get: () => ({ appendLine() {} }) },
-    [file("src/providers/registry.js")]: { getProvider: () => null },
+    [file("src/providers/registry.js")]: { getProvider: () => options.chat ? { chat: options.chat } : null },
     [file("src/tools/definitions.js")]: { getEnabledDefinitions: () => [] },
     [file("src/tools/executor.js")]: { executeToolCall: async () => "" },
     [file("src/tools/shellInfo.js")]: { describeShellBrief: () => "" },
@@ -112,6 +122,8 @@ function setup(options) {
   const ownedElsewhere = new Set(options.ownedElsewhere || []);
   const controller = createChatController({
     id: "tab-1",
+    isAgent: !!options.parentSessionId,
+    parentSessionId: options.parentSessionId,
     ...(options.openSessionId ? { sessionId: options.openSessionId } : {}),
     hooks: {
       canTakeSession: (sessionId) => !ownedElsewhere.has(sessionId),
@@ -119,7 +131,10 @@ function setup(options) {
       onSessionReleased: (sessionId) => released.push(sessionId),
       onSessionUnavailable: (sessionId) => reveals.push(sessionId),
       onSessionsChanged: () => {},
-      onSessionDeleted: () => {},
+      onSessionsDeleted: (ids) => {
+        deletions.push(ids);
+        controller.forgetSessions(new Set(ids));
+      },
       onTitleChanged: () => {},
       onMessage: () => {},
       isSessionBusy: (sessionId) => ownedElsewhere.has(sessionId),
@@ -128,7 +143,7 @@ function setup(options) {
   });
 
   controller.attach((msg) => posted.push(msg));
-  return { controller, posted, reveals, released, sessions };
+  return { controller, posted, reveals, released, sessions, deletions };
 }
 
 /** @param {Array<any>} posted */
@@ -195,4 +210,75 @@ test("closing a chat releases its session and refuses to save afterwards", async
   await controller.saveSession();
   assert.equal(sessions.length, 1);
   assert.equal(sessions[0].messages.length, 1);
+});
+
+const saved = (id, parentSessionId) => ({ id, parentSessionId, messages: [{ role: "user", content: id }] });
+
+test("an agent stays under its parent after saving, reopening, and saving again", async () => {
+  const { controller, sessions, posted } = setup({
+    sessions: [saved("parent"), saved("legacy")],
+    parentSessionId: "parent",
+    chat: async () => ({ text: "Done" }),
+  });
+  assert.equal((await controller.runAgentTask({ task: "Inspect" })).ok, true);
+  const agentId = controller.getSessionId();
+  assert.equal(sessions.find((s) => s.id === agentId).parentSessionId, "parent");
+  controller.postSessions();
+  const message = lastSessionsMessage(posted);
+  assert.equal(message.currentSessionId, agentId);
+  assert.deepEqual(message.sessions.map((s) => s.id), ["parent", "legacy"]);
+  assert.equal(message.sessions[0].children[0].id, agentId);
+
+  const reopened = setup({ sessions, openSessionId: agentId });
+  await reopened.controller.saveSession();
+  assert.equal(sessions.find((s) => s.id === agentId).parentSessionId, "parent");
+});
+
+test("deleting a parent from a child chat clears the subtree including the open child", async () => {
+  const { controller, sessions, deletions } = setup({
+    sessions: [saved("root"), saved("child", "root"), saved("nested", "child"), saved("other")],
+    openSessionId: "child",
+  });
+  controller.handleMessage({ type: "deleteSession", sessionId: "root" });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(deletions, [["root", "child", "nested"]]);
+  assert.notEqual(controller.getSessionId(), "child");
+  assert.deepEqual(sessions.map((s) => s.id), ["other"]);
+});
+
+test("an open child cannot restore a deleted transcript before getting the notification", async () => {
+  const { controller, sessions, released } = setup({
+    sessions: [saved("parent"), saved("child", "parent")],
+    openSessionId: "child",
+  });
+  const removed = await stubs[file("src/config/Settings.js")].deleteSession("parent");
+  await controller.saveSession();
+  assert.deepEqual(sessions, []);
+  controller.forgetSessions(new Set(removed));
+  assert.equal(controller.getSessionId(), null);
+  assert.deepEqual(released, ["child"]);
+});
+
+test("an unsaved running agent cannot save after its parent is deleted", async () => {
+  let modelStarted;
+  let finishModel;
+  const started = new Promise((resolve) => { modelStarted = resolve; });
+  const { controller, sessions } = setup({
+    sessions: [saved("parent")],
+    parentSessionId: "parent",
+    chat: () => new Promise((resolve) => {
+      finishModel = resolve;
+      modelStarted();
+    }),
+  });
+  const run = controller.runAgentTask({ task: "Inspect" });
+  await started;
+  const removed = await stubs[file("src/config/Settings.js")].deleteSession("parent");
+  await controller.saveSession();
+  assert.deepEqual(sessions, []);
+  controller.forgetSessions(new Set(removed));
+  finishModel({ text: "Late reply" });
+  assert.equal((await run).aborted, true);
+  assert.equal(controller.getSessionId(), null);
+  assert.deepEqual(sessions, []);
 });

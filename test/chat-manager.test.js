@@ -251,7 +251,12 @@ function setup(options = {}) {
             for (const agent of ownedAgents) agent.cancel();
             if (config.hooks.abortOwnedAgents) config.hooks.abortOwnedAgents();
           },
-          forgetSession: () => {},
+          forgetSessions: (deletedIds) => {
+            if (!deletedIds.has(state.sessionId) && !deletedIds.has(config.parentSessionId)) return false;
+            if (state.sessionId) config.hooks.onSessionReleased(state.sessionId);
+            state.sessionId = null;
+            return true;
+          },
           isBusy: () => false,
           getTitle: () => state.title,
           getSessionId: () => state.sessionId,
@@ -871,6 +876,27 @@ test("a child session reveals its editor pane without changing the root title or
   assert.deepEqual(statesOf(panel).map((m) => m.sessionId), ["root-session"]);
   closeTab(panel, root.id);
   assert.equal(panel.disposed, false, "the in-webview close message cannot close the root");
+});
+
+test("agents capture the immediate parent's session ID, including nested runs", async () => {
+  const agentParents = [];
+  const { manager, controllers } = setup({
+    sessions: ["root-session", "child-session"].map((id) => ({ id, messages: [{ role: "user", content: id }] })),
+    onCreateController: (config) => {
+      if (config.isAgent) agentParents.push(config.parentSessionId);
+    },
+  });
+  await manager.openChatTab("root-session");
+  const root = controllers.get("tab-1");
+  await root.runAgents(agentRunOptions());
+  const child = controllers.get("tab-2");
+  child.openSession("child-session");
+  await child.runAgents(agentRunOptions());
+  assert.deepEqual(agentParents, ["root-session", "child-session"]);
+
+  manager.handleSessionsDeleted(["root-session", "child-session"]);
+  assert.equal(root.getSessionId(), null);
+  assert.equal(child.getSessionId(), null);
 });
 
 test("closing a retained agent tears down only its subtree, even with synchronous reentry", async () => {

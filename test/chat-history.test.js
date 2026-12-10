@@ -121,7 +121,7 @@ function setup(options) {
       onSessionTaken: () => {},
       onSessionReleased: () => {},
       onSessionsChanged: () => {},
-      onSessionDeleted: () => {},
+      onSessionsDeleted: () => {},
       onTitleChanged: () => {},
       onMessage: () => {},
       activity: { start: () => {}, end: () => {}, warnfor: () => [], warningsFor: () => [] },

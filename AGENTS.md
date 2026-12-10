@@ -6,7 +6,7 @@
 
 The assistant is agentic: it can act on the workspace through tools (read, edit, search, run commands) gated by a risk-based approval policy, and MCP servers can be registered to extend its tool set. Conversations persist as sessions and can be restored.
 
-Several chats can be open at once: the sidebar chat plus any number of editor tabs. Agents open as CCE tabs inside the parent chat. Each conversation has its own session, model, reasoning effort, Stop button and approval cards. A session is owned by one chat at a time. After a window reload, the `WebviewPanelSerializer` restores only each editor panel's main session (`setState`); saved agent sessions can be reopened from Sessions. All chats share the workspace, so cross-chat tool conflicts are surfaced as warnings in approval cards.
+Several chats can be open at once: the sidebar chat plus any number of editor tabs. Agents open as CCE tabs inside the parent chat. Each conversation has its own session, model, reasoning effort, Stop button and approval cards. A session is owned by one chat at a time. After a window reload, the `WebviewPanelSerializer` restores only each editor panel's main session (`setState`); saved agent sessions can be reopened from collapsed branches under the sessions that spawned them. Deletion and expiry remove the entire session subtree. All chats share the workspace, so cross-chat tool conflicts are surfaced as warnings in approval cards.
 
 > Note: this file is read by the extension and injected into the assistant's system prompt as project context — keep it accurate and concise.
 

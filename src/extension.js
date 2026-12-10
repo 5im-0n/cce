@@ -27,12 +27,16 @@ function activate(context) {
   Settings.init(context);
   context.subscriptions.push(startCommandLogCleanup());
 
-  // Delete sessions older than the configured max age
-  void Settings.deleteExpiredSessions().catch((e) => {
-    log.appendLine("Session expiry failed: " + (e instanceof Error ? e.message : String(e)));
-  });
+  const manager = createChatManager(context);
+  chatManager = manager;
 
-  chatManager = createChatManager(context);
+  // Restoration can open a session before expiry finishes. Notify the same
+  // manager when the cascade commits so any such restored chats drop it.
+  void Settings.deleteExpiredSessions()
+    .then(manager.handleSessionsDeleted)
+    .catch((e) => {
+      log.appendLine("Session expiry failed: " + (e instanceof Error ? e.message : String(e)));
+    });
 
   // Register the chat view (the sidebar chat is created on first resolve)
   context.subscriptions.push(

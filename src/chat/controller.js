@@ -53,12 +53,12 @@ const { resolveModelId, getModelReasoning, resolveEffort } = require("./model-ch
  * @property {(sessionId: string) => boolean} [isSessionBusy] - whether another chat
  *   currently shows this session (the dropdown marks it).
  * @property {() => void} onSessionsChanged - broadcast the session list to every chat.
- * @property {(sessionId: string, fromChatId: string) => void} onSessionDeleted - a chat deleted a session.
+ * @property {(sessionIds: string[]) => void} onSessionsDeleted - a chat deleted these saved sessions.
  * @property {(title: string) => void} onTitleChanged - update the tab/view title.
  * @property {(msg: Record<string, any>) => void} onMessage - host message not handled here (e.g. configureModels).
  * @property {ChatActivityRegistry} activity - in-flight tool registry shared by all chats.
  * @property {() => { available: number, maximum: number }} [getAgentCapacity]
- * @property {(options: import("./agent-run").AgentRunOptions & { parentChatId: string }) => Promise<string>} [runAgent]
+ * @property {(options: import("./agent-run").AgentRunOptions & { parentChatId: string, parentSessionId: string }) => Promise<string>} [runAgent]
  * @property {() => void} [abortOwnedAgents] - Cancel agents spawned by this chat.
  * @property {() => void} [onSelfStop] - This chat is itself an agent: the user
  *   pressed its own Stop button. Called only from the webview's
@@ -69,6 +69,7 @@ const { resolveModelId, getModelReasoning, resolveEffort } = require("./model-ch
  * @typedef {Object} ChatControllerOptions
  * @property {string} id - Stable chat id (sidebar chat or panel id).
  * @property {string} [sessionId] - Session to open; omit for a fresh chat.
+ * @property {string} [parentSessionId] - Saved parent of a newly spawned agent chat.
  * @property {boolean} [restoreCurrent] - Sidebar only: restore the persisted current session.
  * @property {boolean} [persistCurrent] - Sidebar only: mirror session changes into the
  *   persisted "current session" pointer so a reload restores it.
@@ -107,8 +108,11 @@ function createChatController(options) {
   let conversation = [];
   /** @type {AbortController | null} */
   let abortController = null;
-  /** @type {string | null} */
+  /** @typedef {{id: string, persisted: boolean, deleted?: boolean}} SessionIdentity */
+  // Queued saves share this identity even after the chat switches sessions.
+  /** @type {SessionIdentity | null} */
   let currentSession = null;
+  let parentSessionId = options.parentSessionId;
   /** @type {string} */
   let activeModel = "";
   /** @type {string | undefined} Only explicit chat selections are stored. */
@@ -301,7 +305,7 @@ function createChatController(options) {
     postModels();
     postSessions();
     if (currentSession) {
-      post({ type: "sessionSwitched", sessionId: currentSession });
+      post({ type: "sessionSwitched", sessionId: currentSession.id });
     }
     if (conversation.length > 0) {
       postHistory();
@@ -352,7 +356,7 @@ function createChatController(options) {
 
   /** Restore the session's model and explicit reasoning choice, if any. */
   function refreshModelChoiceFromSession() {
-    const session = findSession(currentSession);
+    const session = findSession(currentSession?.id);
     activeModel = resolveModelId(Settings.getModels(), session?.modelId, Settings.getDefaultModel());
     reasoningOverride = session?.reasoningEffort;
   }
@@ -400,29 +404,41 @@ function createChatController(options) {
   }
 
   /**
-   * @param {string | null} sessionId
+   * @param {string | null} [sessionId]
    * @returns {import("../config/Settings").Session | undefined}
    */
   function findSession(sessionId) {
     if (!sessionId) return undefined;
-    return Settings.getSessions().find((s) => s.id === sessionId);
+    return Settings.getSessions().find((s) => s && s.id === sessionId);
   }
 
   /**
-   * Load a session's messages/summary into memory. Does not persist anything.
-   * @param {string | null} sessionId
-   * @param {import("../config/Settings").Session | undefined} session
+   * Detach the transcript entries and job cards that the chat can update in place.
+   * @param {ConversationMessage[]} messages
+   * @returns {ConversationMessage[]}
    */
-  function loadIntoMemory(sessionId, session) {
-    currentSession = sessionId;
-    conversation = (session && session.messages) || [];
+  function copyTranscript(messages) {
+    return messages.map((message) => message?.backgroundJobCards
+      ? { ...message, backgroundJobCards: message.backgroundJobCards.map((card) => ({ ...card })) }
+      : { ...message });
+  }
+
+  /**
+   * Load a saved session's transcript and metadata without modifying storage.
+   * @param {import("../config/Settings").Session} session
+   */
+  function loadIntoMemory(session) {
+    currentSession = { id: session.id, persisted: true };
+    parentSessionId = session.parentSessionId;
+    conversation = copyTranscript(session.messages || []);
     ensureMessageIds();
-    summary = (session && session.summary) || null;
-    summaryTurns = (session && session.summaryTurns) || 0;
-    summaryCoversUpTo = (session && session.summaryCoversUpTo) || 0;
-    title = (session && session.title) || "Chat";
+    summary = session.summary || null;
+    summaryTurns = session.summaryTurns || 0;
+    summaryCoversUpTo = session.summaryCoversUpTo || 0;
+    sessionBudget = 0;
+    title = session.title || "Chat";
     refreshModelChoiceFromSession();
-    if (sessionId) hooks.onSessionTaken(sessionId);
+    hooks.onSessionTaken(session.id);
     hooks.onTitleChanged(title);
   }
 
@@ -438,16 +454,16 @@ function createChatController(options) {
     // Another chat may already be showing it (e.g. an editor tab opened during
     // a reload); start fresh rather than stealing the conversation.
     if (!hooks.canTakeSession(sessionId)) {
-      currentSession = null;
       refreshModelChoiceFromSession();
       return;
     }
     const session = findSession(sessionId);
     if (!session) {
+      setCurrentPointer("");
       refreshModelChoiceFromSession();
       return;
     }
-    loadIntoMemory(sessionId, session);
+    loadIntoMemory(session);
   }
 
   /**
@@ -459,14 +475,8 @@ function createChatController(options) {
     if (!hooks.canTakeSession(sessionId)) return false;
     const session = findSession(sessionId);
     if (!session) return false;
-    loadIntoMemory(sessionId, session);
-    // The session carries its own model/effort: refresh the dropdown.
-    postModels();
-    if (conversation.length > 0) {
-      post({ type: "sessionSwitched", sessionId });
-      postHistory();
-    }
-    postSessions();
+    if (sessionId !== currentSession?.id) switchToSession(session);
+    else postSessions();
     return true;
   }
 
@@ -483,11 +493,13 @@ function createChatController(options) {
     });
   }
 
+  /** @returns {SessionIdentity} The current saved or newly allocated session identity. */
   function ensureSession() {
     if (!currentSession) {
-      currentSession = sessionStore.newSessionId();
-      setCurrentPointer(currentSession);
-      hooks.onSessionTaken(currentSession);
+      const id = sessionStore.newSessionId();
+      currentSession = { id, persisted: false };
+      setCurrentPointer(id);
+      hooks.onSessionTaken(id);
     }
     return currentSession;
   }
@@ -500,12 +512,13 @@ function createChatController(options) {
    */
   async function persistSessionFields(fields) {
     if (disposed) return;
-    if (!currentSession) return;
-    const sessionId = currentSession;
+    const session = currentSession;
+    if (!session) return;
     try {
       await Settings.mutateSessions((sessions) => {
-        const existing = sessions.find((s) => s && s.id === sessionId);
-        if (!existing) return; // empty session created before the first message
+        if (session.deleted) return;
+        const existing = sessions.find((s) => s && s.id === session.id);
+        if (!existing) return; // not yet saved, or already deleted
         Object.assign(existing, fields);
       });
     } catch (e) {
@@ -548,87 +561,85 @@ function createChatController(options) {
     }
   }
 
-  /**
-   * Persist the conversation. Never saves empty sessions. Serialized through
-   * Settings.mutateSessions so two chats saving at once cannot drop one
-   * another's write.
-   * @returns {Promise<void>}
-   */
+  /** Persist the live transcript after closing dangling rounds and applying retention. */
   async function saveSession() {
-    // A disposed chat must never write: its tab is gone, and a late save from
-    // an aborted turn could otherwise resurrect a session the user deleted.
-    if (disposed) return;
-    if (conversation.length === 0) return;
+    if (disposed || conversation.length === 0) return;
     jobCardsDirty = false;
-
-    // Tool rounds are persisted, so the transcript is where storage grows:
-    // retention runs here, right before the write, so every save path inherits
-    // it (end of turn, compaction, Stop, tab close, shutdown).
     applyRetention();
+    await writeSessionSnapshot(ensureSession(), conversation);
+  }
 
-    const sessionId = ensureSession();
+  /**
+   * Save a detached snapshot through the serialized session mutation queue.
+   * @param {SessionIdentity} session
+   * @param {ConversationMessage[]} messages
+   * @returns {Promise<boolean>} Whether a snapshot was stored.
+   */
+  async function writeSessionSnapshot(session, messages) {
+    if (disposed || messages.length === 0) return false;
     const now = new Date().toISOString();
-    const messages = conversation;
     const nextTitle = sessionStore.titleFromConversation(messages);
-    // Snapshot the choice before the queued write; the user may open another
-    // session before this one is actually stored.
     const fields = {
-      messages,
+      messages: copyTranscript(messages),
       summary: summary || undefined,
       summaryTurns: summaryTurns || 0,
-      summaryCoversUpTo: summaryCoversUpTo || 0,
+      summaryCoversUpTo: Math.min(summaryCoversUpTo, messages.length),
       updatedAt: now,
       modelId: activeModel || undefined,
       reasoningEffort: reasoningOverride,
+      ...(parentSessionId ? { parentSessionId } : {}),
     };
 
     try {
-      await Settings.mutateSessions((sessions) => {
-        // Clean out any other empty sessions (placeholders from "new chat").
+      const stored = await Settings.mutateSessions((sessions) => {
+        if (session.deleted) return;
+        const existing = sessions.find((s) => s && s.id === session.id);
+        // Check against the latest data, not when the save was queued. A save
+        // can run after a delete but before its notification reaches this chat.
+        if (!existing && session.persisted) return;
         const kept = sessionStore.withoutEmptySessions(sessions);
+        if (!existing && fields.parentSessionId && !kept.some((s) => s.id === fields.parentSessionId)) return;
+
+        const index = kept.findIndex((s) => s.id === session.id);
+        const written = {
+          ...existing,
+          ...fields,
+          id: session.id,
+          createdAt: existing?.createdAt || now,
+          title: existing?.title && !existing.title.startsWith("Chat ") ? existing.title : nextTitle,
+        };
+        if (index < 0) kept.push(written);
+        else kept[index] = written;
         sessions.length = 0;
         sessions.push(...kept);
-
-        const existing = sessions.find((s) => s && s.id === sessionId);
-        if (existing) {
-          Object.assign(existing, fields);
-          // Auto-title from the first user message while the title is generic.
-          if (!existing.title || existing.title.startsWith("Chat ")) {
-            existing.title = nextTitle;
-          }
-        } else {
-          sessions.push({
-            id: sessionId,
-            title: nextTitle,
-            createdAt: now,
-            ...fields,
-          });
-        }
-        const written = sessions.find((s) => s.id === sessionId);
-        if (written && written.title && written.title !== title) {
-          title = written.title;
-          hooks.onTitleChanged(title);
-        }
       });
+      const written = stored.find((s) => s && s.id === session.id);
+      if (!written || session.deleted) return false;
+      session.persisted = true;
+      if (currentSession === session && !disposed && written.title !== title) {
+        title = written.title;
+        hooks.onTitleChanged(title);
+      }
+      hooks.onSessionsChanged();
+      return true;
     } catch (e) {
       log.appendLine("Chat " + chatId + ": save session failed: " + (e instanceof Error ? e.message : String(e)));
-      return;
+      return false;
     }
-    hooks.onSessionsChanged();
   }
 
   function postSessions() {
     const sessions = sessionStore.withoutEmptySessions(Settings.getSessions());
     // Sessions another chat is showing right now: the dropdown marks them, so
     // "open in a tab" is not a surprise (it reveals that chat instead).
-    const busySessionIds =
-      typeof hooks.isSessionBusy === "function"
-        ? sessions.map((s) => s.id).filter((id) => id !== currentSession && hooks.isSessionBusy(id))
-        : [];
+    const currentSessionId = currentSession?.id || "";
+    const busySessionIds = hooks.isSessionBusy
+      ? sessions.map((s) => s.id).filter((id) => id !== currentSessionId && hooks.isSessionBusy(id))
+      : [];
     post({
       type: "sessionsLoaded",
-      sessions,
-      currentSessionId: currentSession || "",
+      sessions: sessionStore.buildSessionTree(sessions),
+      currentSessionId,
       busySessionIds,
     });
   }
@@ -640,27 +651,40 @@ function createChatController(options) {
     handleCancel();
     void resetBackgroundJobs();
     void saveSession();
-    releaseSession();
+    clearSession();
+    postSessionState();
+  }
+
+  /** Reset history fields and release the old identity before posting state. */
+  function clearSession() {
+    const session = currentSession;
     currentSession = null;
+    parentSessionId = undefined;
     conversation = [];
     summary = null;
     summaryTurns = 0;
     summaryCoversUpTo = 0;
+    sessionBudget = 0;
     title = "Chat";
     setCurrentPointer("");
+    if (session) hooks.onSessionReleased(session.id);
     hooks.onTitleChanged(title);
     refreshModelChoiceFromSession();
-    postSessions();
+  }
+
+  /** Replay session-specific UI after a switch or reset. */
+  function postSessionState() {
     postModels();
-    post({ type: "sessionSwitched", sessionId: "" });
-    post({ type: "historyRestored", messages: [] });
+    post({ type: "sessionSwitched", sessionId: currentSession?.id || "" });
+    postHistory();
+    postSessions();
   }
 
   /**
    * @param {string} sessionId
    */
   function switchSession(sessionId) {
-    if (sessionId === currentSession) {
+    if (sessionId === currentSession?.id) {
       postSessions();
       return;
     }
@@ -677,92 +701,67 @@ function createChatController(options) {
       postSessions();
       return;
     }
+    switchToSession(session);
+  }
+
+  /** @param {import("../config/Settings").Session} session */
+  function switchToSession(session) {
     approvals.rejectAll("Session switched");
     approvals.resetSession();
     handleCancel();
     void resetBackgroundJobs();
     void saveSession();
     releaseSession();
-    setCurrentPointer(sessionId);
-    loadIntoMemory(sessionId, session);
-    postModels();
-    post({ type: "sessionSwitched", sessionId });
-    postHistory();
-    postSessions();
+    setCurrentPointer(session.id);
+    loadIntoMemory(session);
+    postSessionState();
   }
 
   /** Release ownership of the current session (another chat may open it). */
   function releaseSession() {
-    if (currentSession) hooks.onSessionReleased(currentSession);
+    if (currentSession) hooks.onSessionReleased(currentSession.id);
   }
 
   /**
-   * Another chat deleted the session this chat is showing. Drop it here too,
-   * otherwise the next save would resurrect the deleted session.
-   * @param {string} sessionId
+   * Drop a deleted session, including an unsaved agent linked to a deleted parent.
+   * @param {ReadonlySet<string>} deletedIds
+   * @returns {boolean} Whether this chat dropped its session.
    */
-  function forgetSession(sessionId) {
-    if (currentSession !== sessionId) return;
+  function forgetSessions(deletedIds) {
+    const session = currentSession;
+    if (!(session && deletedIds.has(session.id)) && !(parentSessionId && deletedIds.has(parentSessionId))) return false;
+
+    // Cancellation can synchronously trigger other chat teardown and saves.
+    // Drop this transcript (including unflushed job cards) before any of it.
+    if (session) session.deleted = true;
+    pendingJobCards = [];
+    jobCardsDirty = false;
+    turnStreamText = "";
+    clearSession();
+    approvals.rejectAll("Session deleted");
+    approvals.resetSession();
     handleCancel();
     void resetBackgroundJobs();
-    releaseSession();
-    currentSession = null;
-    conversation = [];
-    summary = null;
-    summaryTurns = 0;
-    summaryCoversUpTo = 0;
-    title = "Chat";
-    setCurrentPointer("");
-    hooks.onTitleChanged(title);
-    refreshModelChoiceFromSession();
-    postModels();
-    post({ type: "sessionSwitched", sessionId: "" });
-    post({ type: "historyRestored", messages: [] });
-    postSessions();
+    postSessionState();
+    return true;
   }
 
   /**
+   * Delete a history branch in the chat's active storage scope.
    * @param {string} sessionId
+   * @returns {Promise<void>}
    */
-  function deleteSession(sessionId) {
-    const deletingCurrent = currentSession === sessionId;
-    if (deletingCurrent) {
-      handleCancel();
-      void resetBackgroundJobs();
-      approvals.rejectAll("Session deleted");
-      approvals.resetSession();
-      releaseSession();
-      // Drop the transcript before any save happens: switchSession persists
-      // the current chat first, which would otherwise resurrect the entry we
-      // are deleting.
-      currentSession = null;
-      conversation = [];
-      summary = null;
-      summaryTurns = 0;
-      summaryCoversUpTo = 0;
+  async function deleteSession(sessionId) {
+    if (typeof sessionId !== "string" || !sessionId) return;
+    try {
+      const deletedIds = await Settings.deleteSession(sessionId);
+      hooks.onSessionsDeleted(deletedIds);
+      // The menu may have been stale and nothing was removed.
+      if (deletedIds.length === 0) postSessions();
+    } catch (e) {
+      log.appendLine("Chat " + chatId + ": delete session failed: " + (e instanceof Error ? e.message : String(e)));
+      postError("", "Could not delete the session.");
     }
-    void Settings.mutateSessions((sessions) => {
-      const remaining = sessions.filter((s) => s && s.id !== sessionId);
-      sessions.length = 0;
-      sessions.push(...remaining);
-    }).then(() => {
-      const sessions = sessionStore.withoutEmptySessions(Settings.getSessions());
-      if (deletingCurrent && sessions.length > 0) {
-        switchSession(sessions[0].id);
-      } else if (deletingCurrent) {
-        title = "Chat";
-        setCurrentPointer("");
-        hooks.onTitleChanged(title);
-        refreshModelChoiceFromSession();
-        postModels();
-        post({ type: "sessionSwitched", sessionId: "" });
-        post({ type: "historyRestored", messages: [] });
-        postSessions();
-      } else {
-        postSessions();
-      }
-      hooks.onSessionDeleted(sessionId, chatId);
-    });
   }
 
   // ── messaging ──
@@ -1063,6 +1062,7 @@ function createChatController(options) {
     const controller = new AbortController();
     const onAbort = () => controller.abort();
     const signal = abortController ? abortController.signal : undefined;
+    const transcript = conversation;
     if (signal) {
       if (signal.aborted) controller.abort();
       else signal.addEventListener("abort", onAbort);
@@ -1103,6 +1103,7 @@ function createChatController(options) {
       const viewStart = alignBoundary(conversation, summaryCoversUpTo);
       summaryCoversUpTo = Math.min(viewStart + plan.old.length, conversation.length);
       await saveSession();
+      if (transcript !== conversation) return;
       // True token reduction: previous summary + folded turns − new summary.
       const tokensSaved =
         estimateTextTokens(prevSummary || "") +
@@ -1196,6 +1197,7 @@ function createChatController(options) {
           "The results gathered so far are shown above. To continue, raise the compaction trigger threshold in settings, or split the request into smaller steps.";
         conversation.push({ role: "assistant", content: text });
         await saveSession();
+        if (transcript !== conversation) return;
         turnStopReason = "budget";
         turnStreamText = turnStreamText ? turnStreamText + "\n\n" + text : text;
         post({ type: "partialResponse", messageId, text });
@@ -1222,12 +1224,15 @@ function createChatController(options) {
     const result = await provider.chat(
       messages, modelConfig.modelId, modelConfig.endpoint, apiKey,
       (chunk) => {
+        if (transcript !== conversation) return;
         turnStreamText += chunk;
         post({ type: "partialResponse", messageId, text: chunk });
       },
       signal,
       requestTools.length > 0 ? requestTools : undefined,
-      (thinking) => post({ type: "thinkingDelta", messageId, text: thinking }),
+      (thinking) => {
+        if (transcript === conversation) post({ type: "thinkingDelta", messageId, text: thinking });
+      },
       reasoningEffort,
       modelConfig.requestParameters
     );
@@ -1247,6 +1252,7 @@ function createChatController(options) {
         content: result.text && result.text.trim() ? result.text : null,
         tool_calls: result.toolCalls,
       };
+      const roundStart = conversation.length;
       messages.push(carrier);
       conversation.push({ role: "assistant", content: carrier.content, tool_calls: result.toolCalls });
       for (const tc of result.toolCalls) {
@@ -1307,8 +1313,20 @@ function createChatController(options) {
               // asks for its own tool calls in its own tab, exactly like a chat
               // the user started (and an explicit `deny` policy still wins).
               if (hooks.runAgent && !agentRun) {
+                const parent = ensureSession();
+                if (!parent.persisted) {
+                  // The child can finish before its parent's first turn does.
+                  // Checkpoint only the prefix before this open round: running
+                  // live retention here would close unanswered calls early.
+                  await writeSessionSnapshot(parent, transcript.slice(0, roundStart));
+                  signal?.throwIfAborted();
+                }
+                if (!parent.persisted || parent.deleted || !findSession(parent.id)) {
+                  throw new Error("The parent chat session could not be saved.");
+                }
                 toolResult = await hooks.runAgent({
                   parentChatId: chatId,
+                  parentSessionId: parent.id,
                   tasks: toolArgs.tasks || [],
                   modelConfig,
                   reasoningEffort,
@@ -1405,6 +1423,7 @@ function createChatController(options) {
 
     conversation.push({ role: "assistant", content: result.text });
     await saveSession();
+    if (transcript !== conversation) return;
 
     log.appendLine("Response: text=" + (result.text ? result.text.length + " chars" : "empty") + ", thinking=" + (result.thinking ? result.thinking.length + " chars" : "none"));
 
@@ -1608,7 +1627,7 @@ function createChatController(options) {
         postModels();
         postSessions();
         if (currentSession) {
-          post({ type: "sessionSwitched", sessionId: currentSession });
+          post({ type: "sessionSwitched", sessionId: currentSession.id });
         }
         postHistory();
         approvals.replayPending();
@@ -1648,7 +1667,7 @@ function createChatController(options) {
         switchSession(msg.sessionId);
         break;
       case "deleteSession":
-        deleteSession(msg.sessionId);
+        void deleteSession(msg.sessionId);
         break;
       case "setReasoningEffort":
         setReasoningEffort(msg.effort, msg.modelId);
@@ -1693,9 +1712,9 @@ function createChatController(options) {
 
   // ── initial state ──
 
-  if (options.sessionId) {
-    const session = findSession(options.sessionId);
-    loadIntoMemory(options.sessionId, session);
+  const initialSession = findSession(options.sessionId);
+  if (initialSession) {
+    loadIntoMemory(initialSession);
   } else if (options.restoreCurrent) {
     restoreCurrentSession();
   } else {
@@ -1711,12 +1730,12 @@ function createChatController(options) {
     abortAll,
     handleMessage,
     openSession,
-    forgetSession,
+    forgetSessions,
     saveSession,
     postModels,
     postSessions,
     getTitle: () => title,
-    getSessionId: () => currentSession,
+    getSessionId: () => currentSession?.id ?? null,
     getModelId: () => activeModel,
     getReasoningEffort: () => resolveEffort(reasoningFor(), reasoningOverride).effort,
     getLastAssistantResponse: () => {

@@ -27,6 +27,10 @@ const SIDEBAR_CHAT_ID = "sidebar";
  */
 
 /**
+ * @typedef {import("./agent-run").AgentRunOptions & { parentChatId: string, parentSessionId?: string }} VisibleAgentOptions
+ */
+
+/**
  * @typedef {Object} OpenChat
  * @property {ChatController} controller
  * @property {ReturnType<typeof createChatGroup>} group
@@ -74,8 +78,8 @@ function createChatManager(context) {
   // edited, reordered or deleted in Settings reaches every open chat —
   // including chats opened after the panel was already showing.
   unregisterSettingsListener = ModelConfigPanel.addListener(broadcastModels);
-  // Deleting a session in Settings must also reach the chats showing it.
-  unregisterSessionsListener = ModelConfigPanel.addSessionListener(handleSessionDeletedElsewhere);
+  // Settings and chat deletions use the same cascade notification path.
+  unregisterSessionsListener = ModelConfigPanel.addSessionListener(handleSessionsDeleted);
 
   /**
    * @param {string} chatId
@@ -87,27 +91,21 @@ function createChatManager(context) {
     chat.panelHost.setTitle(title || "Chat");
   }
 
-  /** A chat deleted a session: every other chat that had it loaded drops it, so
-   * a later save cannot resurrect the deleted entry.
-   * @param {string} sessionId
-   * @param {string} fromChatId
-   */
-  function handleSessionDeleted(sessionId, fromChatId) {
-    for (const [chatId, chat] of chats) {
-      if (chatId === fromChatId) continue;
-      chat.controller.forgetSession(sessionId);
-    }
-    broadcastSessions();
-  }
-
   /**
-   * A session was deleted from the Settings panel (or expired). Every chat
-   * showing it must drop it, otherwise its next save would resurrect the
-   * entry the user just deleted.
-   * @param {string} sessionId
+   * Apply a committed deletion cascade from chat history, Settings or expiry.
+   * @param {readonly string[]} sessionIds
+   * @returns {void}
    */
-  function handleSessionDeletedElsewhere(sessionId) {
-    for (const chat of chats.values()) chat.controller.forgetSession(sessionId);
+  function handleSessionsDeleted(sessionIds) {
+    if (sessionIds.length === 0) return;
+    const deletedIds = new Set(sessionIds);
+    // Children were registered after their parents. Clear them first: stopping
+    // a parent can synchronously close its agents and try to save their chats.
+    for (const { controller, cancelAgent } of Array.from(chats.values()).reverse()) {
+      if (controller.forgetSessions(deletedIds)) {
+        cancelAgent?.({ closeTab: false, reason: "its session or parent session was deleted" });
+      }
+    }
     broadcastSessions();
   }
 
@@ -145,7 +143,7 @@ function createChatManager(context) {
    * a hard limit — the tasks that do not fit are reported as not started rather
    * than queued, so the parent model never waits on work nobody is running.
    *
-   * @param {import("./agent-run").AgentRunOptions & { parentChatId: string }} options
+   * @param {VisibleAgentOptions} options
    * @returns {Promise<string>}
    */
   async function runVisibleAgents(options) {
@@ -172,6 +170,9 @@ function createChatManager(context) {
         "or do this work yourself with the normal tools.";
     }
     const accepted = tasks.slice(0, available);
+    // Capture once for the whole batch. A retained tab can switch sessions; its
+    // agents belong to the history that spawned them, not its later selection.
+    const parentSessionId = options.parentSessionId ?? parentChat.controller.getSessionId() ?? undefined;
 
     // Reserve before setup to close the race between simultaneous agent calls.
     agentJobCount += accepted.length;
@@ -180,7 +181,7 @@ function createChatManager(context) {
     const jobs = accepted.map(async (task, index) => {
       try {
         refreshAgentCapacity();
-        return await spawnVisibleAgent(options, task, index);
+        return await spawnVisibleAgent({ ...options, parentSessionId }, task, index);
       } finally {
         // Neither cancellation nor closing a tab settles the job. Keep its
         // reservation until setup/run/cleanup has actually returned or thrown.
@@ -215,7 +216,7 @@ function createChatManager(context) {
    * Run one child in the parent's group. It has its own transcript and tool
    * approvals, but no separate VS Code panel.
    *
-   * @param {import("./agent-run").AgentRunOptions & { parentChatId: string }} options
+   * @param {VisibleAgentOptions} options
    * @param {string} task
    * @param {number} index
    * @returns {Promise<import("./agent-run").AgentTaskReport>}
@@ -234,6 +235,7 @@ function createChatManager(context) {
     try {
       agentChat = createController(agentId, {
         isAgent: true,
+        parentSessionId: options.parentSessionId,
         modelId: options.modelConfig.id,
         reasoningEffort: options.reasoningEffort,
       });
@@ -382,18 +384,13 @@ function createChatManager(context) {
 
   /**
    * @param {string} chatId
-   * @param {{ sessionId?: string, restoreCurrent?: boolean, persistCurrent?: boolean, isAgent?: boolean, modelId?: string, reasoningEffort?: string }} options
+   * @param {Omit<import("./controller").ChatControllerOptions, "id" | "hooks">} options
    * @returns {ChatController}
    */
   function createController(chatId, options) {
     return createChatController({
+      ...options,
       id: chatId,
-      sessionId: options.sessionId,
-      restoreCurrent: options.restoreCurrent,
-      persistCurrent: options.persistCurrent,
-      isAgent: options.isAgent === true,
-      modelId: options.modelId,
-      reasoningEffort: options.reasoningEffort,
       hooks: {
         canTakeSession: (sessionId) => ownership.canTake(sessionId, chatId),
         onSessionTaken: (sessionId) => {
@@ -414,8 +411,8 @@ function createChatManager(context) {
           const owner = ownership.ownerOf(sessionId);
           return owner !== null && owner !== chatId;
         },
-        onSessionsChanged: () => broadcastSessions(),
-        onSessionDeleted: (sessionId, fromChatId) => handleSessionDeleted(sessionId, fromChatId),
+        onSessionsChanged: broadcastSessions,
+        onSessionsDeleted: handleSessionsDeleted,
         onTitleChanged: (title) => setChatTitle(chatId, title),
         onMessage: (msg) => handleUnhandledMessage(chatId, msg),
         activity,
@@ -723,6 +720,7 @@ function createChatManager(context) {
     openChatTab,
     broadcastModels,
     broadcastSessions,
+    handleSessionsDeleted,
     runVisibleAgents,
     getAgentCapacity: () => ({
       maximum: Settings.getMaxSimultaneousAgents(),

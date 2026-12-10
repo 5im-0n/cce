@@ -123,6 +123,115 @@ function withoutEmptySessions(sessions) {
   return (Array.isArray(sessions) ? sessions : []).filter((s) => s && Array.isArray(s.messages) && s.messages.length > 0);
 }
 
+/** @typedef {{ id: string, parentSessionId?: string, scope?: string }} SessionLink */
+/** @template T @typedef {T & { children: SessionTreeNode<T>[] }} SessionTreeNode */
+
+/**
+ * Resolve links only to existing parents in the same scope. Untagged sessions
+ * (from a single memento) share their own scope.
+ * @template {SessionLink} T
+ * @param {readonly T[]} sessions
+ * @returns {Map<T, T>}
+ */
+function resolveSessionParents(sessions) {
+  /** @type {Map<string | undefined, Map<string, T>>} */
+  const byScope = new Map();
+  for (const session of sessions) {
+    if (!session || typeof session.id !== "string" || !session.id) continue;
+    let byId = byScope.get(session.scope);
+    if (!byId) {
+      byId = new Map();
+      byScope.set(session.scope, byId);
+    }
+    if (!byId.has(session.id)) byId.set(session.id, session);
+  }
+
+  /** @type {Map<T, T>} */
+  const parents = new Map();
+  for (const session of sessions) {
+    if (!session || typeof session.id !== "string" || !session.id || !session.parentSessionId) continue;
+    const parent = byScope.get(session.scope)?.get(session.parentSessionId);
+    if (parent) parents.set(session, parent);
+  }
+  return parents;
+}
+
+/**
+ * Build a forest of shallow session copies, preserving input order among roots
+ * and siblings. Promote orphans and cycle members to roots without dropping
+ * their non-cyclic children or changing any stored links.
+ * @template {SessionLink} T
+ * @param {readonly T[]} sessions
+ * @returns {SessionTreeNode<T>[]}
+ */
+function buildSessionTree(sessions) {
+  /** @type {SessionTreeNode<T>[]} */
+  const nodes = sessions.filter((session) => session && typeof session.id === "string" && session.id)
+    .map((session) => ({ ...session, children: [] }));
+  const parents = resolveSessionParents(nodes);
+  const checked = new Set();
+  for (const node of nodes) {
+    const path = new Set();
+    /** @type {SessionTreeNode<T> | undefined} */
+    let current = node;
+    while (current && !checked.has(current) && !path.has(current)) {
+      path.add(current);
+      current = parents.get(current);
+    }
+    if (current && path.has(current)) {
+      // Remove only the cycle's edges, not the branches that lead into it.
+      let member = current;
+      do {
+        const parent = parents.get(member);
+        parents.delete(member);
+        member = parent;
+      } while (member && member !== current);
+    }
+    for (const member of path) checked.add(member);
+  }
+
+  /** @type {SessionTreeNode<T>[]} */
+  const roots = [];
+  for (const node of nodes) {
+    const parent = parents.get(node);
+    if (parent) parent.children.push(node);
+    else roots.push(node);
+  }
+  return roots;
+}
+
+/**
+ * Collect existing roots and all descendants reachable via same-scope links.
+ * Missing root IDs are ignored. Each session is visited at most once, even
+ * with overlapping roots or a cycle in storage.
+ * @template {SessionLink} T
+ * @param {readonly T[]} sessions
+ * @param {Iterable<string>} rootIds
+ * @returns {Set<string>}
+ */
+function collectSessionSubtreeIds(sessions, rootIds) {
+  const roots = new Set(rootIds);
+  /** @type {Map<T, T[]>} */
+  const children = new Map();
+  for (const [child, parent] of resolveSessionParents(sessions)) {
+    const siblings = children.get(parent);
+    if (siblings) siblings.push(child);
+    else children.set(parent, [child]);
+  }
+
+  const pending = sessions.filter((session) => session && roots.has(session.id));
+  const visited = new Set();
+  const ids = new Set();
+  while (pending.length > 0) {
+    const session = pending.pop();
+    if (!session || visited.has(session)) continue;
+    visited.add(session);
+    ids.add(session.id);
+    for (const child of children.get(session) ?? []) pending.push(child);
+  }
+  return ids;
+}
+
 module.exports = {
   mutateSessions,
   whenIdle,
@@ -130,5 +239,7 @@ module.exports = {
   newSessionId,
   titleFromConversation,
   withoutEmptySessions,
+  buildSessionTree,
+  collectSessionSubtreeIds,
   _resetQueue,
 };

@@ -114,6 +114,28 @@
       cursor: pointer; font-size: 16px; opacity: 0.6;
     }
     .session-list-header button:hover { opacity: 1; }
+    [data-ui="sessionItems"] { max-height: 40vh; overflow: auto; }
+    .session-tree { list-style: none; }
+    .session-children {
+      margin-inline-start: 16px;
+      border-inline-start: 1px solid var(--vscode-sideBarSectionHeader-border);
+    }
+    .session-toggle, .session-toggle-spacer {
+      flex: 0 0 22px;
+      margin-inline-end: 4px;
+    }
+    .session-toggle {
+      padding: 2px;
+      border: none;
+      border-radius: 4px;
+      background: none;
+      color: inherit;
+      cursor: pointer;
+    }
+    .session-toggle:hover { background: var(--vscode-toolbar-hoverBackground); }
+    .session-toggle::before { content: '\25B8'; display: inline-block; }
+    .session-toggle[aria-expanded="true"]::before { transform: rotate(90deg); }
+    .session-item button:focus-visible { outline: 1px solid var(--vscode-focusBorder); }
     .session-item {
       display: flex;
       align-items: center;
@@ -122,13 +144,29 @@
       border-top: 1px solid var(--vscode-sideBarSectionHeader-border);
     }
     .session-item:hover { background: var(--vscode-list-hoverBackground); }
-    .session-item.active { background: var(--vscode-list-activeSelectionBackground); }
+    .session-item.active {
+      background: var(--vscode-list-activeSelectionBackground);
+      color: var(--vscode-list-activeSelectionForeground);
+    }
     .session-item .si-title {
       flex: 1;
+      min-width: 0;
+      padding: 0;
+      border: none;
+      background: none;
+      color: inherit;
+      cursor: pointer;
+      font: inherit;
       font-size: 12px;
+      text-align: start;
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
+    }
+    .session-item .si-agent {
+      font-size: 10px;
+      font-weight: 600;
+      margin-inline-start: 6px;
     }
     .session-item .si-time {
       font-size: 10px;
@@ -139,27 +177,27 @@
     .session-item .si-del {
       background: none;
       border: none;
-      color: var(--vscode-foreground);
+      color: inherit;
       cursor: pointer;
       opacity: 0;
       font-size: 14px;
       padding: 0 4px;
       margin-left: 4px;
     }
-    .session-item:hover .si-del { opacity: 0.5; }
-    .session-item .si-del:hover { opacity: 1; }
     .session-item .si-tab {
       background: none;
       border: none;
-      color: var(--vscode-foreground);
+      color: inherit;
       cursor: pointer;
       opacity: 0;
       font-size: 12px;
       padding: 0 4px;
       margin-left: 4px;
     }
-    .session-item:hover .si-tab { opacity: 0.5; }
-    .session-item .si-tab:hover { opacity: 1; }
+    .session-item:hover :is(.si-del, .si-tab) { opacity: 0.5; }
+    .session-item :is(.si-del, .si-tab):is(:hover, :focus-visible),
+    .session-item .si-del.session-delete-branch { opacity: 1; }
+    .session-item .session-delete-branch { color: var(--vscode-editorWarning-foreground, #cca700); }
     /* A session already shown by another chat: dimmed, with the tab button lit
        so "open" reads as "switch to that chat". */
     .session-item.si-busy .si-title { opacity: 0.7; }
@@ -850,6 +888,7 @@
     var newSessionBtn = ui("newSessionBtn");
     var sessionList = ui("sessionList");
     var sessionItems = ui("sessionItems");
+    var expandedSessions = new Set();
     var closeSessions = ui("closeSessions");
     var attachBtn = ui("attachBtn");
     var imagePreviewStrip = ui("imagePreviewStrip");
@@ -1306,7 +1345,7 @@
       return marked.parse(text, { gfm: true, breaks: true });
     }
 
-    function escH(s) { return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;"); }
+    function escH(s) { return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;"); }
 
     // ── textarea auto-resize ──
     function autoResize() {
@@ -1817,33 +1856,72 @@
     }
 
     /**
-     * @param {Array<{id: string, title: string, updatedAt: string}>} sessions
+     * @typedef {{id: string, title: string, updatedAt: string, parentSessionId?: string, children?: SessionNode[]}} SessionNode
+     */
+    /**
+     * Render the host's session tree, treating legacy rows without children as leaves.
+     * @param {SessionNode[]} sessions
      * @param {string} currentId
-     * @param {Array<string>} [busySessionIds] - sessions another chat is showing.
+     * @param {string[]} [busySessionIds] - sessions another chat is showing.
      */
     function renderSessions(sessions, currentId, busySessionIds) {
-      var busy = {};
-      (busySessionIds || []).forEach(function (id) { busy[id] = true; });
-      sessionItems.innerHTML = sessions.map(function(s) {
+      var busy = new Set(busySessionIds || []);
+      var activeElement = document.activeElement;
+      var focusedId = sessionItems.contains(activeElement) && activeElement.matches('.session-toggle')
+        ? activeElement.dataset.id : null;
+      var nextExpanded = new Set();
+
+      function renderNode(s, isChild) {
+        var children = Array.isArray(s.children) ? s.children : [];
+        var hasChildren = children.length > 0;
+        var expanded = hasChildren && expandedSessions.has(s.id);
+        if (expanded) nextExpanded.add(s.id);
         var active = s.id === currentId ? " active" : "";
         var time = new Date(s.updatedAt).toLocaleDateString();
-        // A session another chat already shows is marked, and its "open in a
-        // tab" button explains that it reveals that chat instead of opening a
-        // second conversation on the same transcript.
-        var elsewhere = busy[s.id] ? " si-busy" : "";
-        var tabTitle = busy[s.id]
+        var title = s.title || "New session";
+        var agentBadge = isChild || s.parentSessionId ? '<span class="si-agent">Agent</span>' : '';
+        // If another chat already shows this session, opening it reveals that chat.
+        var elsewhere = busy.has(s.id) ? " si-busy" : "";
+        var tabTitle = elsewhere
           ? "This session is already open in another CCE chat \u2014 clicking switches to it"
           : "Open in a new editor tab";
-        return '<div class="session-item' + active + elsewhere + '" data-id="' + escH(s.id) + '">' +
-          '<span class="si-title">' + escH(s.title || "New session") + '</span>' +
+        var deleteLabel = 'Delete ' + title + (hasChildren ? ' and its descendant agent sessions' : '');
+        var id = escH(s.id);
+        var disclosure = hasChildren
+          ? '<button type="button" class="session-toggle" data-id="' + id + '" aria-expanded="' + expanded +
+            '" aria-label="' + escH('Agent sessions for ' + title) + '"></button>'
+          : '<span class="session-toggle-spacer" aria-hidden="true"></span>';
+        return '<li><div class="session-item' + active + elsewhere + '" data-id="' + id + '">' + disclosure +
+          '<button type="button" class="si-title"' + (active ? ' aria-current="true"' : '') + '>' + escH(title) + '</button>' + agentBadge +
           '<span class="si-time">' + escH(time) + '</span>' +
-          '<button class="si-tab" data-id="' + escH(s.id) + '" title="' + escH(tabTitle) + '">&#8599;</button>' +
-          '<button class="si-del" data-id="' + escH(s.id) + '" title="Delete">&times;</button>' +
-        '</div>';
-      }).join('');
-      sessionItems.querySelectorAll('.session-item').forEach(function(el) {
-        el.addEventListener('click', function(e) {
-          if (e.target.classList.contains('si-del') || e.target.classList.contains('si-tab')) return;
+          '<button type="button" class="si-tab" data-id="' + id + '" title="' + escH(tabTitle) + '">&#8599;</button>' +
+          '<button type="button" class="si-del' + (hasChildren ? ' session-delete-branch' : '') +
+            '" data-id="' + id + '" title="' + escH(deleteLabel) + '" aria-label="' + escH(deleteLabel) + '">' +
+            (hasChildren ? '&#9888; ' : '') + '&times;</button>' +
+        '</div>' + (hasChildren ? renderTree(children, true, !expanded) : '') + '</li>';
+      }
+
+      function renderTree(nodes, nested, hidden) {
+        return '<ul role="list" class="session-tree' + (nested ? ' session-children' : '') + '"' +
+          (hidden ? ' hidden' : '') + '>' + nodes.map(function (s) { return renderNode(s, nested); }).join('') + '</ul>';
+      }
+
+      sessionItems.innerHTML = renderTree(sessions || [], false, false);
+      expandedSessions = nextExpanded;
+      sessionItems.querySelectorAll('.session-toggle').forEach(function (btn) {
+        var id = btn.dataset.id;
+        btn.addEventListener('click', function (e) {
+          e.stopPropagation();
+          var expanded = !expandedSessions.has(id);
+          if (expanded) expandedSessions.add(id);
+          else expandedSessions.delete(id);
+          btn.setAttribute('aria-expanded', String(expanded));
+          btn.parentElement.nextElementSibling.hidden = !expanded;
+        });
+        if (id === focusedId) btn.focus({ preventScroll: true });
+      });
+      sessionItems.querySelectorAll('.session-item').forEach(function (el) {
+        el.addEventListener('click', function () {
           send({ type: 'switchSession', sessionId: el.dataset.id });
           sessionList.style.display = 'none';
         });

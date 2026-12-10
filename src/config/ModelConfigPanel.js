@@ -2,6 +2,7 @@ const vscode = require("vscode");
 const path = require("path");
 const fs = require("fs");
 const Settings = require("./Settings");
+const { buildSessionTree } = require("./sessionStore");
 const { parseReasoningConfig } = require("./reasoning");
 const { parseRequestParameters } = require("../providers/request-parameters");
 const processManager = require("../mcp/processManager");
@@ -121,14 +122,13 @@ class ModelConfigPanel {
     ModelConfigPanel._listeners.delete(listener);
   }
 
-  /** @type {Set<(sessionId: string) => void>} */
+  /** @type {Set<(deletedIds: string[]) => void>} */
   static _sessionListeners = new Set();
 
   /**
-   * Register a callback invoked after a session is deleted or expired from the
-   * settings panel, so open chats can drop it before their next save
-   * resurrects it.
-   * @param {(sessionId: string) => void} listener
+   * Register a callback that receives all IDs removed by a settings panel
+   * deletion or expiry cleanup, so open chats do not save them again.
+   * @param {(deletedIds: string[]) => void} listener
    * @returns {() => void} Unregister function.
    */
   static addSessionListener(listener) {
@@ -136,13 +136,12 @@ class ModelConfigPanel {
     return () => ModelConfigPanel._sessionListeners.delete(listener);
   }
 
-  /**
-   * @param {string} sessionId
-   */
-  static _notifySessionDeleted(sessionId) {
+  /** @param {string[]} deletedIds */
+  static _notifySessionsDeleted(deletedIds) {
+    if (deletedIds.length === 0) return;
     for (const listener of Array.from(ModelConfigPanel._sessionListeners)) {
       try {
-        listener(sessionId);
+        listener(deletedIds.slice());
       } catch (e) {
         log().appendLine("Session listener failed: " + (e instanceof Error ? e.message : String(e)));
       }
@@ -357,7 +356,7 @@ class ModelConfigPanel {
       useAgentsMd: Settings.getUseAgentsMd(),
       agentsMdPath: Settings.getAgentsMdPath(),
       mcpServers: Settings.getMcpServers().map(mcpServerForWebview),
-      sessions: Settings.getAllSessions(),
+      sessions: buildSessionTree(Settings.getAllSessions()),
       sessionsMaxAge: Settings.getSessionsMaxAge(),
       compaction: Settings.getCompaction(),
     });
@@ -704,22 +703,16 @@ class ModelConfigPanel {
     return { server, stopped: true };
   }
 
-  /** @param {string} sessionId @param {"global"|"workspace"} scope */
+  /** @param {string} sessionId @param {"global"|"workspace"} [scope] */
   static async _deleteSession(sessionId, scope) {
-    await Settings.deleteSession(sessionId, scope);
-    ModelConfigPanel._notifySessionDeleted(sessionId);
+    const deletedIds = await Settings.deleteSession(sessionId, scope);
+    ModelConfigPanel._notifySessionsDeleted(deletedIds);
     ModelConfigPanel._postData();
   }
 
   static async _deleteExpiredSessions() {
-    // Collect the ids that disappear so open chats can drop them; a chat that
-    // keeps a deleted session in memory would write it back on its next save.
-    const before = new Set(Settings.getAllSessions().map((s) => s.id));
-    await Settings.deleteExpiredSessions();
-    const after = new Set(Settings.getAllSessions().map((s) => s.id));
-    for (const id of before) {
-      if (!after.has(id)) ModelConfigPanel._notifySessionDeleted(id);
-    }
+    const deletedIds = await Settings.deleteExpiredSessions();
+    ModelConfigPanel._notifySessionsDeleted(deletedIds);
     ModelConfigPanel._postData();
   }
 

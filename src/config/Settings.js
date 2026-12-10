@@ -351,45 +351,61 @@ function getAllSessions() {
 }
 
 /**
- * Delete a single session from its scope.
- * @param {string} sessionId
- * @param {"global"|"workspace"} scope
+ * Select roots and remove their subtrees from the latest stored sessions inside
+ * one queued mutation. Report only IDs actually removed from this memento.
+ * @param {vscode.Memento} memento
+ * @param {(sessions: Session[]) => Iterable<string>} selectRoots
+ * @returns {Promise<string[]>}
  */
-async function deleteSession(sessionId, scope) {
-  const memento = scope === "workspace" ? _ctx.workspaceState : _ctx.globalState;
+async function _deleteSessionSubtrees(memento, selectRoots) {
+  const deletedIds = new Set();
   await sessionStore.mutateSessions(memento, SESSIONS_KEY, (sessions) => {
-    const remaining = sessions.filter((s) => s.id !== sessionId);
-    sessions.length = 0;
-    sessions.push(...remaining);
+    const ids = sessionStore.collectSessionSubtreeIds(sessions, selectRoots(sessions));
+    return sessions.filter((session) => {
+      if (!session || !ids.has(session.id)) return true;
+      deletedIds.add(session.id);
+      return false;
+    });
   });
+  return [...deletedIds];
 }
 
 /**
- * Delete all sessions (global + workspace) older than the configured maxAgeDays.
+ * Delete a session and all descendants in its scope.
+ * @param {string} sessionId
+ * @param {"global"|"workspace"} [scope] - Defaults to the current session memento.
+ * @returns {Promise<string[]>} IDs removed from storage.
+ */
+function deleteSession(sessionId, scope) {
+  const memento = scope === undefined ? _getMemento() : scope === "workspace" ? _ctx.workspaceState : _ctx.globalState;
+  return _deleteSessionSubtrees(memento, () => [sessionId]);
+}
+
+/**
+ * Delete expired sessions and their descendants in global storage and, when
+ * open, the current workspace. A recent descendant does not keep a root alive.
+ * @returns {Promise<string[]>} Unique IDs removed from storage.
  */
 async function deleteExpiredSessions() {
   const maxAge = getSessionsMaxAge();
-  if (maxAge <= 0) return;
+  if (!Number.isFinite(maxAge) || maxAge <= 0) return [];
   const cutoff = Date.now() - maxAge * 86400000;
-  const keep = (sessions) => {
-    const remaining = sessions.filter((s) => new Date(s.updatedAt).getTime() >= cutoff);
-    sessions.length = 0;
-    sessions.push(...remaining);
-  };
+  /** @param {Session[]} sessions */
+  const expiredIds = (sessions) => sessions
+    // As before, discard sessions without a valid timestamp too.
+    .filter((session) => session && !(new Date(session.updatedAt).getTime() >= cutoff))
+    .map((session) => session.id);
 
-  // Global sessions
-  await sessionStore.mutateSessions(_ctx.globalState, SESSIONS_KEY, keep);
-
-  // Workspace sessions (if a workspace is open)
-  const hasWorkspace = vscode.workspace.workspaceFolders && vscode.workspace.workspaceFolders.length > 0;
-  if (hasWorkspace) {
-    await sessionStore.mutateSessions(_ctx.workspaceState, SESSIONS_KEY, keep);
-  }
+  const mementos = [_ctx.globalState];
+  if (_getMemento() === _ctx.workspaceState) mementos.push(_ctx.workspaceState);
+  const deleted = await Promise.all(mementos.map((memento) => _deleteSessionSubtrees(memento, expiredIds)));
+  return [...new Set(deleted.flat())];
 }
 
 /**
  * @typedef {Object} Session
  * @property {string} id
+ * @property {string} [parentSessionId] - Parent session in the same memento.
  * @property {string} title
  * @property {string} createdAt
  * @property {string} updatedAt
