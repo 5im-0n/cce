@@ -61,7 +61,7 @@ function setup() {
   const sandbox = {
     AbortController,
     crypto: webcrypto,
-    marked: { parse: text => text },
+    marked: require("../webview-ui/marked"),
     document: { createElement: tag => element(tag), addEventListener() {} },
     window: { addEventListener() {}, getSelection: () => null },
   };
@@ -181,7 +181,7 @@ test("stopping a job is separate from cancelling an assistant-only follow-up", (
   pane.receive({ type: "partialResponse", messageId: "follow-up", text: "Job finished." });
   pane.receive({ type: "responseComplete", messageId: "follow-up" });
   assert.equal(pane.messages.querySelector(".thinking"), null);
-  assert.equal(pane.messages.querySelector(".message.assistant").querySelector(".message-content").innerHTML, "Job finished.");
+  assert.equal(pane.messages.querySelector(".message.assistant").querySelector(".message-content").innerHTML, "<p>Job finished.</p>\n");
   assert.equal(pane.messages.querySelector(".message.user"), null);
   assert.equal(pane.composer.title, "Send");
   assert.equal(stop.hidden, false);
@@ -273,7 +273,7 @@ test("host auto-wake beating a plain send preserves its draft and the active fol
   pane.receive({ type: "partialResponse", messageId: "follow-up", text: "finished." });
   finishFollowUp(pane);
   assert.deepEqual(pane.messages.querySelectorAll(".message.assistant"), [running]);
-  assert.equal(running.querySelector(".message-content").innerHTML, "Job finished.");
+  assert.equal(running.querySelector(".message-content").innerHTML, "<p>Job finished.</p>\n");
   assert.equal(pane.composer.title, "Send");
   pane.composer.click();
   const retry = pane.sent.at(-1);

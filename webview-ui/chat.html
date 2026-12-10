@@ -1374,8 +1374,28 @@
     }
 
     // ── markdown renderer (uses marked library) ──
+    /** Render file paths as native VS Code command links, not webview navigation. */
     function renderMD(text) {
-      return marked.parse(text, { gfm: true, breaks: true });
+      var renderer = new marked.Renderer();
+      var renderLink = renderer.link;
+      renderer.link = function (token) {
+        var href = token.href;
+        // Exclude in-page anchors, query-only links, and web/URI schemes, except
+        // for file targets. Ignore :line[:column] when detecting a URI scheme.
+        var pathname = href.split("#", 1)[0].replace(/:\d+(?::\d+)?$/, "");
+        var file = pathname && !/^(?:\/\/|\?|(?:https?|ftp|mailto|tel|sms|data|javascript|command|vscode(?:-insiders)?):)/i.test(href) && (
+          /^(?:file:\/|[a-z]:[\\/])/i.test(pathname) || !/^[a-z][a-z\d+.-]*:/i.test(pathname)
+        );
+        var vscodeFile = /^vscode(?:-insiders)?:\/\/file\//i.test(href);
+        if (file || vscodeFile) {
+          // Some VS Code versions decode the query twice; keep escaped path
+          // characters intact until the command resolves the file path.
+          var args = JSON.stringify([href]).replace(/%/g, "\\u0025");
+          token = Object.assign({}, token, { href: "command:cce.openFileLink?" + encodeURIComponent(args) });
+        }
+        return renderLink.call(this, token);
+      };
+      return marked.parse(text, { gfm: true, breaks: true, renderer: renderer });
     }
 
     function escH(s) { return String(s).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;"); }

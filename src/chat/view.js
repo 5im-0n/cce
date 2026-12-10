@@ -1,8 +1,12 @@
 const vscode = require("vscode");
 const { renderChatHtml } = require("./html");
+const { OPEN_FILE_LINK } = require("./file-links");
 const { PANEL_VIEW_TYPE } = require("./panel-state");
 const { createChatGroup } = require("./group");
 const log = require("../config/log").get();
+
+/** @type {vscode.WebviewOptions} */
+const CHAT_WEBVIEW_OPTIONS = { enableScripts: true, enableCommandUris: [OPEN_FILE_LINK] };
 
 /** @typedef {import("./group").ChatGroup} ChatGroup */
 /** @typedef {import("./group").ChatController} ChatController */
@@ -31,7 +35,7 @@ function createSidebarViewHost(context, getGroup) {
       log.appendLine("resolveWebviewView called");
       const html = renderChatHtml(context.extensionPath);
       const group = getGroup();
-      view.webview.options = { enableScripts: true };
+      view.webview.options = CHAT_WEBVIEW_OPTIONS;
       current?.unbind();
       const binding = { view, unbind: group.bind(view.webview, "sidebar") };
       current = binding;
@@ -68,7 +72,7 @@ function createSidebarViewHost(context, getGroup) {
 function attachEditorChatPanel(context, panel, controller, group, onClosed) {
   const html = renderChatHtml(context.extensionPath);
   panel.iconPath = vscode.Uri.joinPath(context.extensionUri, "resources", "icon.png");
-  panel.webview.options = { enableScripts: true };
+  panel.webview.options = CHAT_WEBVIEW_OPTIONS;
   const unbind = group.bind(panel.webview, "editor");
 
   let closed = false;
@@ -105,7 +109,7 @@ function createEditorChatPanel(context, controller, group, onClosed) {
     PANEL_VIEW_TYPE,
     "CCE: " + controller.getTitle(),
     vscode.ViewColumn.Beside,
-    { enableScripts: true, retainContextWhenHidden: true }
+    { ...CHAT_WEBVIEW_OPTIONS, retainContextWhenHidden: true }
   );
   return attachEditorChatPanel(context, panel, controller, group, onClosed);
 }

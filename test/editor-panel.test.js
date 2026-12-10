@@ -106,6 +106,14 @@ function setupEditor(sessionId, onClosed = () => {}) {
   return { panel, root, group, host };
 }
 
+test("restored and sidebar chats allow only the file link command", () => {
+  const { panel, group } = setupEditor("s1");
+  const sidebar = makeView();
+  createSidebarViewHost(context, () => group).provider.resolveWebviewView(sidebar);
+  assert.deepEqual(panel.webview.options.enableCommandUris, ["cce.openFileLink"]);
+  assert.deepEqual(sidebar.webview.options.enableCommandUris, ["cce.openFileLink"]);
+});
+
 const rootTab = { chatId: "root", label: "Main chat" };
 
 test("handshake posts the ordered roster first, then replays every chat and selects the latest reveal", () => {
@@ -278,7 +286,9 @@ test("creating an editor uses a single panel and keeps title and reveal behavior
   const host = createEditorChatPanel(context, root.controller, group, () => {});
   panel.ready();
   group.addChat(makeController("agent").controller, "Agent", undefined, () => {});
-  assert.deepEqual(creations, [["cceChat", "CCE: Chat", -2, { enableScripts: true, retainContextWhenHidden: true }]]);
+  assert.deepEqual(creations, [["cceChat", "CCE: Chat", -2, {
+    enableScripts: true, enableCommandUris: ["cce.openFileLink"], retainContextWhenHidden: true,
+  }]]);
   host.setTitle("Login flow");
   host.reveal();
   assert.equal(panel.title, "CCE: Login flow");

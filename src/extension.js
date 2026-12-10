@@ -3,6 +3,7 @@ const Settings = require("./config/Settings");
 const log = require("./config/log").get();
 const processManager = require("./mcp/processManager");
 const { createChatManager } = require("./chat/manager");
+const { OPEN_FILE_LINK, openFileLink } = require("./chat/file-links");
 const { whenIdle } = require("./config/sessionStore");
 const { startCommandLogCleanup } = require("./tools/command-log");
 
@@ -65,6 +66,8 @@ function activate(context) {
       return chatManager ? chatManager.openChatTab() : undefined;
     })
   );
+
+  context.subscriptions.push(vscode.commands.registerCommand(OPEN_FILE_LINK, openFileLink));
 
   // Start all enabled stdio MCP servers
   _startMcpServers();

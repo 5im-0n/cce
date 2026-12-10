@@ -14,7 +14,7 @@ A minimal, transparent VSCode chat interface for LLMs. **You decide what gets se
 
 - **Multi-model** — OpenAI, Anthropic, and any OpenAI-compatible endpoint (Ollama, vLLM, LM Studio)
 - **Streaming responses** — tokens appear as they're generated
-- **Markdown rendering** — code blocks, tables, lists via `marked`
+- **Markdown rendering** — code blocks, tables, and lists via `marked`. File paths open in the editor, including paths outside the workspace and links to specific lines (e.g. `src/extension.js#L56`). `vscode://file/...` links open in the current window for workspace files and keep VS Code's normal URL handling otherwise.
 - **Thinking display** — reasoning content in collapsible blocks (o1, o3, DeepSeek-R1, Qwen)
 - **Tool calling** — model can read/write files, search code, list directories, run commands, get diagnostics
 - **MCP servers** — Model Context Protocol support for external tools (web search, APIs)
