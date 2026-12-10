@@ -86,8 +86,8 @@ replace generated parameter values. For example, OpenRouter provider routing:
 
 ### Reasoning levels
 
-In **CCE Settings → Models → Reasoning defaults**, enter one API value per line,
-then select a default from that list. In **Add/Edit Model**, an OpenAI-compatible
+In **CCE Settings → Reasoning**, enter one API value per line, then select a
+shared default from that list. In **Models → Add/Edit Model**, an OpenAI-compatible
 model can inherit the shared settings or replace both the list and default. For
 example, add `xxxHigh` to a model's list and select it in chat; CCE sends
 `xxxHigh` exactly as entered in `reasoning.effort` on `/responses`.

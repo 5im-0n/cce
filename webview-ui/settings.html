@@ -232,12 +232,9 @@
       color: var(--vscode-descriptionForeground);
       margin-top: 2px;
     }
-    .reasoning-defaults {
-      margin-bottom: 20px;
-      padding-bottom: 20px;
-      border-bottom: 1px solid var(--vscode-sideBarSectionHeader-border);
-    }
     .reasoning-help { margin-bottom: 12px; }
+    .settings-link { color: var(--vscode-textLink-foreground); }
+    .settings-link:hover { color: var(--vscode-textLink-activeForeground); }
     .reasoning-feedback {
       font-size: 12px;
       color: var(--vscode-descriptionForeground);
@@ -409,6 +406,10 @@
       <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><path fill-rule="evenodd" d="M1.75 2.5a.75.75 0 0 1 .75-.75h11a.75.75 0 0 1 .75.75v11a.75.75 0 0 1-.75.75h-11a.75.75 0 0 1-.75-.75v-11zm1.5 11.25V3.25h9.5v10.5h-9.5z" clip-rule="evenodd"/><path d="M4.75 5.5a.75.75 0 0 1 .75-.75h5a.75.75 0 0 1 0 1.5h-5a.75.75 0 0 1-.75-.75zm0 2.5a.75.75 0 0 1 .75-.75h5a.75.75 0 0 1 0 1.5h-5a.75.75 0 0 1-.75-.75zm0 2.5a.75.75 0 0 1 .75-.75h3a.75.75 0 0 1 0 1.5h-3a.75.75 0 0 1-.75-.75z"/></svg>
       Models
     </button>
+    <button class="tab-btn" id="reasoningTabBtn" data-tab="reasoning" aria-controls="tab-reasoning">
+      <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M2.75 4h10.5m-10.5 4h10.5m-10.5 4h10.5M6 2.5v3m4 1v3m-4 1v3"/></svg>
+      Reasoning
+    </button>
     <button class="tab-btn" data-tab="context">
       <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor"><path fill-rule="evenodd" d="M13.78 4.22a.75.75 0 0 1 0 1.06l-7.25 7.25a.75.75 0 0 1-1.06 0L2.22 9.28a.75.75 0 0 1 1.06-1.06L6 10.94l6.72-6.72a.75.75 0 0 1 1.06 0z" clip-rule="evenodd"/></svg>
       Context
@@ -430,26 +431,6 @@
   <!-- ── Models tab ── -->
   <section class="tab-content active" id="tab-models">
     <h2>Models</h2>
-
-    <section class="reasoning-defaults" aria-labelledby="reasoningDefaultsTitle">
-      <h3 id="reasoningDefaultsTitle">Reasoning defaults</h3>
-      <p class="api-key-hint reasoning-help">Shared across workspaces. For OpenAI-compatible models that inherit these settings, the list defines the chat Reasoning menu. The default is used when the chat has no valid selection. A model can replace both below.</p>
-      <div class="form-group">
-        <label for="reasoningDefaultsLevels">Reasoning levels (one API value per line)</label>
-        <textarea id="reasoningDefaultsLevels" rows="4" spellcheck="false" autocapitalize="off" disabled aria-describedby="reasoningDefaultsLevelsHint reasoningDefaultsRouteHint reasoningDefaultsError"></textarea>
-        <p class="api-key-hint" id="reasoningDefaultsLevelsHint">Values appear in this order. Use the spelling and case your API expects, such as <code>xxxHigh</code>.</p>
-      </div>
-      <div class="form-group">
-        <label for="reasoningDefaultsEffort">Default effort</label>
-        <select id="reasoningDefaultsEffort" disabled aria-describedby="reasoningDefaultsError"></select>
-      </div>
-      <p class="api-key-hint" id="reasoningDefaultsRouteHint">The exact lowercase value <code>off</code> is optional. Selecting it in chat uses <code>/chat/completions</code> without CCE-generated reasoning parameters. Every other effort uses <code>/responses</code>. If your endpoint only supports <code>/chat/completions</code>, include <code>off</code> and use it as the default. Explicit request JSON still applies, and the model may still reason internally.</p>
-      <div class="actions">
-        <button type="button" class="btn-primary" id="saveReasoningDefaultsBtn" disabled>Save Reasoning Defaults</button>
-        <span class="reasoning-feedback" id="reasoningDefaultsStatus" role="status"></span>
-      </div>
-      <div class="reasoning-feedback reasoning-error" id="reasoningDefaultsError" role="alert"></div>
-    </section>
 
     <div class="model-list" id="modelList">
       <div class="empty-hint">No models configured yet.</div>
@@ -485,6 +466,7 @@
           <option value="replace">Replace with custom levels and default</option>
         </select>
         <p class="api-key-hint" id="modelReasoningModeHint">For this model only. To use a chat-completions-only endpoint, make sure the effective list includes lowercase <code>off</code>, and select it in chat.</p>
+        <p class="api-key-hint"><a class="settings-link" id="editReasoningDefaultsLink" href="#tab-reasoning">Edit shared defaults</a></p>
       </div>
       <div id="modelReasoningCustom" hidden>
         <div class="form-group">
@@ -514,6 +496,27 @@
       <button class="btn-primary" id="saveBtn">Add Model</button>
       <button class="btn-secondary" id="cancelBtn" style="display:none">Cancel</button>
     </div>
+  </section>
+
+  <!-- ── Reasoning tab ── -->
+  <section class="tab-content" id="tab-reasoning" aria-labelledby="reasoningDefaultsTitle">
+    <h2 id="reasoningDefaultsTitle" tabindex="-1">Reasoning defaults</h2>
+    <p class="api-key-hint reasoning-help">Shared across workspaces. For OpenAI-compatible models that inherit these settings, the list defines the chat Reasoning menu. The default is used when the chat has no valid selection. To replace the list and default for one model, edit that model in the Models tab.</p>
+    <div class="form-group">
+      <label for="reasoningDefaultsLevels">Reasoning levels (one API value per line)</label>
+      <textarea id="reasoningDefaultsLevels" rows="4" spellcheck="false" autocapitalize="off" disabled aria-describedby="reasoningDefaultsLevelsHint reasoningDefaultsRouteHint reasoningDefaultsError"></textarea>
+      <p class="api-key-hint" id="reasoningDefaultsLevelsHint">Values appear in this order. Use the spelling and case your API expects, such as <code>xxxHigh</code>.</p>
+    </div>
+    <div class="form-group">
+      <label for="reasoningDefaultsEffort">Default effort</label>
+      <select id="reasoningDefaultsEffort" disabled aria-describedby="reasoningDefaultsError"></select>
+    </div>
+    <p class="api-key-hint" id="reasoningDefaultsRouteHint">The exact lowercase value <code>off</code> is optional. Selecting it in chat uses <code>/chat/completions</code> without CCE-generated reasoning parameters. Every other effort uses <code>/responses</code>. If your endpoint only supports <code>/chat/completions</code>, include <code>off</code> and use it as the default. Explicit request JSON still applies, and the model may still reason internally.</p>
+    <div class="actions">
+      <button type="button" class="btn-primary" id="saveReasoningDefaultsBtn" disabled>Save Reasoning Defaults</button>
+      <span class="reasoning-feedback" id="reasoningDefaultsStatus" role="status"></span>
+    </div>
+    <div class="reasoning-feedback reasoning-error" id="reasoningDefaultsError" role="alert"></div>
   </section>
 
   <!-- ── Context tab ── -->
@@ -682,6 +685,12 @@
         document.getElementById('tab-' + tab).classList.add('active');
         if (enteringMcp) vscode.postMessage({ type: 'refreshMcpTools' });
       });
+    });
+
+    document.getElementById('editReasoningDefaultsLink').addEventListener('click', function (event) {
+      event.preventDefault();
+      document.getElementById('reasoningTabBtn').click();
+      document.getElementById('reasoningDefaultsTitle').focus();
     });
 
     // ── Models tab ──
