@@ -278,10 +278,9 @@ for (const stage of ["getApiKey", "fetchMcpTools"]) {
         assert.equal(rejected.aborted, false);
         assert.equal(rejected.text, "");
         assert.match(rejected.error, /Wait for the current response/);
-        const userError = posted.find((m) => m.type === "error" && m.messageId === "m2");
+        const userError = posted.find((m) => m.type === "sendRejected" && m.messageId === "m2");
         assert.ok(userError, "the ordinary overlap is explicitly rejected too");
-        assert.match(userError.error, /Wait for the current response/);
-        assert.equal(userError.turnRejected, true, "the UI must preserve the active turn");
+        assert.match(userError.reason, /Wait for the current response/);
 
         // The rejected agent's signal must not become the active cancellation
         // source. In the complete case the original turn must still succeed.
@@ -294,9 +293,9 @@ for (const stage of ["getApiKey", "fetchMcpTools"]) {
         if (finish === "Stop") {
           controller.handleMessage({ type: "cancelMessage" });
           controller.handleMessage({ type: "sendMessage", messageId: "m3", text: "send while unwinding" });
-          const lateError = posted.find((m) => m.type === "error" && m.messageId === "m3");
+          const lateError = posted.find((m) => m.type === "sendRejected" && m.messageId === "m3");
           assert.ok(lateError, "Stop retains ownership until startup unwinds");
-          assert.match(lateError.error, /Wait for the current response/);
+          assert.match(lateError.reason, /Wait for the current response/);
           assert.equal(controller.isBusy(), true);
           assert.deepEqual(busySequence(posted, before), [true]);
         }
@@ -322,7 +321,7 @@ for (const stage of ["getApiKey", "fetchMcpTools"]) {
         assert.ok(posted.some((m) => m.type === "responseComplete" && m.messageId === firstId));
         assert.deepEqual(
           posted.filter((m) => m.type === "error").map((m) => m.messageId),
-          finish === "Stop" ? ["m2", "agent-progress", "m3"] : ["m2", "agent-progress"],
+          ["agent-progress"],
           "the accepted request is not reported as an error"
         );
 
@@ -451,9 +450,13 @@ for (const failure of [
     assert.equal(providerCalls, 0, "startup failed before the provider");
     assert.equal(controller.isBusy(), false);
     assert.deepEqual(busySequence(posted, before), [true, false]);
-    assert.deepEqual(posted.filter((m) => m.type === "error"), [
-      { type: "error", messageId: "failed", error: failure.name },
+    const preAcceptance = failure.hook === "getApiKey";
+    const failureType = preAcceptance ? "sendRejected" : "error";
+    const failureMessage = preAcceptance ? { reason: failure.name } : { error: failure.name };
+    assert.deepEqual(posted.filter((m) => m.type === failureType), [
+      { type: failureType, messageId: "failed", ...failureMessage },
     ]);
+    assert.equal(posted.some((m) => m.type === "sendAccepted" && m.messageId === "failed"), !preAcceptance);
 
     controller.handleMessage({ type: "sendMessage", messageId: "retry", text: "try again" });
     assert.equal(controller.isBusy(), true);
@@ -465,7 +468,7 @@ for (const failure of [
     assert.equal(controller.isBusy(), false);
     assert.deepEqual(busySequence(posted, before), [true, false, true, false]);
     assert.ok(posted.some((m) => m.type === "responseComplete" && m.messageId === "retry"));
-    assert.equal(posted.filter((m) => m.type === "error").length, 1);
+    assert.equal(posted.filter((m) => m.type === failureType).length, 1);
   });
 }
 
@@ -488,8 +491,11 @@ test("Stop during edit persistence still replays the committed history", async (
   controller.handleMessage({ type: "cancelMessage" });
   saving.resolve();
   await settle();
-  const history = posted.slice(before).find((m) => m.type === "historyRestored");
-  assert.ok(history, "the cancelled regeneration still displays the committed edit");
+  const editMessages = posted.slice(before);
+  const acceptance = editMessages.findIndex((m) => m.type === "sendAccepted" && m.messageId === "edited");
+  const historyIndex = editMessages.findIndex((m) => m.type === "historyRestored");
+  assert.ok(acceptance >= 0 && historyIndex > acceptance, "acknowledge the committed edit before replaying it");
+  const history = editMessages[historyIndex];
   assert.deepEqual(history.messages, [{ role: "user", id: "m1", content: "edited prompt", images: [] }]);
   assert.equal(calls, 1, "Stop prevents regeneration");
   assert.equal(controller.isBusy(), false);

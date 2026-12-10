@@ -1,5 +1,6 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const { webcrypto } = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
@@ -20,10 +21,13 @@ function element(tag = "div", dataUi = "") {
         add: (name) => { if (!this.classList.contains(name)) this.className += " " + name; },
         remove: (name) => { this.className = this.className.split(" ").filter((cls) => cls !== name).join(" "); },
         contains: (name) => this.className.split(" ").includes(name),
+        toggle: (name, force) => (force ? this.classList.add(name) : this.classList.remove(name)),
       };
     },
     addEventListener(name, handler) { handlers.set(name, handler); },
-    click() { handlers.get("click")?.(); },
+    dispatch(name, event = {}) { handlers.get(name)?.(event); },
+    click() { if (!this.disabled) this.dispatch("click", { target: this }); },
+    focus() {},
     setAttribute(name, value) { this[name] = value; },
     appendChild(child) { return this.insertBefore(child, null); },
     insertBefore(child, next) {
@@ -37,13 +41,15 @@ function element(tag = "div", dataUi = "") {
       this.parent.children.splice(this.parent.children.indexOf(this), 1);
       this.parent = null;
     },
-    querySelectorAll(selector) {
+    matches(selector) {
       const data = /^\[data-ui="(.*)"\]$/.exec(selector);
-      const classes = selector.startsWith(".") ? selector.slice(1).split(".") : null;
-      return this.children.flatMap(child => {
-        const matches = data ? child.dataUi === data[1] : classes ? classes.every(name => child.classList.contains(name)) : child.tag === selector;
-        return (matches ? [child] : []).concat(child.querySelectorAll(selector));
-      });
+      if (data) return this.dataUi === data[1];
+      if (selector.startsWith(".")) return selector.slice(1).split(".").every(name => this.classList.contains(name));
+      return this.tag === selector;
+    },
+    closest(selector) { return this.matches(selector) ? this : this.parent?.closest(selector) ?? null; },
+    querySelectorAll(selector) {
+      return this.children.flatMap(child => (child.matches(selector) ? [child] : []).concat(child.querySelectorAll(selector)));
     },
     querySelector(selector) { return this.querySelectorAll(selector)[0] || null; },
     contains(node) { return this === node || this.children.some(child => child.contains(node)); },
@@ -54,6 +60,7 @@ function element(tag = "div", dataUi = "") {
 function setup() {
   const sandbox = {
     AbortController,
+    crypto: webcrypto,
     marked: { parse: text => text },
     document: { createElement: tag => element(tag), addEventListener() {} },
     window: { addEventListener() {}, getSelection: () => null },
@@ -67,10 +74,12 @@ function setup() {
     const composer = ui("sendBtn");
     const input = ui("userInput");
     composer.title = "Send";
+    ui("editBanner").style.display = "none";
+    ui("sendStatus").hidden = true;
     messages.appendChild(Object.assign(element(), { className: "empty-state" }));
     const sent = [];
-    const { receive } = sandbox.createChatPane(root, message => sent.push({ ...message }), () => {});
-    return { root, messages, composer, input, sent, receive };
+    const { receive } = sandbox.createChatPane(root, message => sent.push(structuredClone(message)), () => {});
+    return { root, ui, messages, composer, input, sent, receive };
   };
 }
 
@@ -176,4 +185,199 @@ test("stopping a job is separate from cancelling an assistant-only follow-up", (
   assert.equal(pane.messages.querySelector(".message.user"), null);
   assert.equal(pane.composer.title, "Send");
   assert.equal(stop.hidden, false);
+});
+
+function pressEnter(pane) {
+  pane.input.dispatch("keydown", { key: "Enter", preventDefault() {} });
+}
+
+function startFollowUp(pane) {
+  pane.receive({ type: "backgroundTurnStarted", messageId: "follow-up" });
+  pane.receive({ type: "busyChanged", busy: true });
+}
+
+function finishFollowUp(pane) {
+  pane.receive({ type: "responseComplete", messageId: "follow-up" });
+  pane.receive({ type: "busyChanged", busy: false });
+}
+
+const image = { id: "img-1", name: "diagram.png", dataUrl: "data:image/png;base64,YQ==", size: 1 };
+
+test("send waits for its own acceptance without clearing the draft or rendering optimistically", () => {
+  const pane = setup()();
+  pane.input.value = "  my draft  ";
+  pane.receive({ type: "imagesAttached", images: [image] });
+  pressEnter(pane);
+  const [submission] = pane.sent;
+  assert.deepEqual(submission, { type: "sendMessage", messageId: submission.messageId, text: "my draft", images: [image] });
+  assert.ok(submission.messageId);
+  assert.equal(pane.composer.disabled, true);
+  assert.equal(pane.input.readOnly, true);
+  assert.equal(pane.ui("attachBtn").disabled, true);
+  assert.equal(pane.ui("imagePreviewStrip").querySelector(".remove-btn").disabled, true);
+  assert.equal(pane.ui("sendStatus").hidden, false);
+
+  pane.composer.click();
+  pressEnter(pane);
+  pane.receive({ type: "sendAccepted", messageId: "stale" });
+  pane.receive({ type: "sendRejected", messageId: "stale", reason: "not this draft" });
+  pane.receive({ type: "busyChanged", busy: true });
+  assert.equal(pane.sent.length, 1);
+  assert.equal(pane.input.value, "  my draft  ");
+  assert.equal(pane.ui("imagePreviewStrip").querySelector("img").src, image.dataUrl);
+  assert.equal(pane.messages.querySelector(".message.user"), null);
+  assert.equal(pane.messages.querySelector(".thinking"), null);
+  assert.match(pane.ui("sendStatus").textContent, /confirmation/);
+
+  const lateImage = { ...image, id: "img-2", name: "late.png" };
+  pane.receive({ type: "imagesAttached", images: [lateImage] });
+  pane.receive({ type: "sendAccepted", messageId: submission.messageId });
+  assert.equal(pane.input.value, "");
+  assert.equal(pane.input.readOnly, false);
+  assert.deepEqual(pane.ui("imagePreviewStrip").querySelectorAll("img").map(img => img.alt), [lateImage.name]);
+  assert.equal(pane.ui("sendStatus").hidden, true);
+  assert.equal(pane.composer.title, "Stop");
+  const bubble = pane.messages.querySelector(".message.user");
+  assert.equal(bubble.dataset.msgId, submission.messageId);
+  assert.equal(bubble.textContent, "my draft");
+  assert.equal(bubble.querySelector("img").src, image.dataUrl);
+  pane.input.value = "next draft";
+  pane.receive({ type: "sendAccepted", messageId: submission.messageId });
+  pane.receive({ type: "sendRejected", messageId: submission.messageId, reason: "duplicate reply" });
+  assert.equal(pane.input.value, "next draft");
+  assert.deepEqual(pane.messages.querySelectorAll(".message.user"), [bubble]);
+  assert.equal(pane.ui("sendStatus").hidden, true);
+});
+
+test("host auto-wake beating a plain send preserves its draft and the active follow-up stream", () => {
+  const pane = setup()();
+  pane.input.value = "unsent question";
+  pane.composer.click();
+  const [submission] = pane.sent;
+  startFollowUp(pane);
+  assert.equal(pane.composer.disabled, false);
+  assert.equal(pane.composer.title, "Stop");
+  pane.composer.click();
+  assert.deepEqual(pane.sent.at(-1), { type: "cancelMessage" });
+  pane.receive({ type: "partialResponse", messageId: "follow-up", text: "Job " });
+  const running = pane.messages.querySelector(".message.assistant");
+  pane.receive({ type: "sendRejected", messageId: submission.messageId, reason: "Wait for the follow-up" });
+  assert.equal(pane.input.value, "unsent question");
+  assert.equal(pane.input.readOnly, false);
+  assert.equal(pane.ui("sendStatus").textContent, "Wait for the follow-up");
+  assert.equal(pane.ui("sendStatus").classList.contains("error"), true);
+  assert.equal(pane.composer.title, "Stop");
+  assert.equal(pane.messages.querySelector(".message.user"), null);
+  assert.equal(pane.messages.querySelector(".message.error"), null);
+  assert.equal(running.querySelector(".response-actions"), null);
+  pane.receive({ type: "partialResponse", messageId: "follow-up", text: "finished." });
+  finishFollowUp(pane);
+  assert.deepEqual(pane.messages.querySelectorAll(".message.assistant"), [running]);
+  assert.equal(running.querySelector(".message-content").innerHTML, "Job finished.");
+  assert.equal(pane.composer.title, "Send");
+  pane.composer.click();
+  const retry = pane.sent.at(-1);
+  assert.equal(retry.text, submission.text);
+  assert.notEqual(retry.messageId, submission.messageId);
+  pane.receive({ type: "sendAccepted", messageId: submission.messageId });
+  assert.equal(pane.input.value, "unsent question");
+  assert.equal(pane.composer.disabled, true);
+  pane.receive({ type: "sendAccepted", messageId: retry.messageId });
+  assert.equal(pane.input.value, "");
+  assert.equal(pane.messages.querySelector(".message.user").dataset.msgId, retry.messageId);
+});
+
+test("host auto-wake beating an edit preserves its target and images for retry", () => {
+  const pane = setup()();
+  const original = { role: "user", id: "original", content: "original question", images: [image] };
+  const replay = { type: "historyRestored", messages: [original] };
+  pane.receive(replay);
+  pane.messages.dispatch("click", { target: pane.messages.querySelector(".edit-btn") });
+  assert.deepEqual(pane.sent[0], { type: "editMessage", id: original.id });
+  pane.receive({ type: "editAccepted", id: original.id, content: original.content, images: [image] });
+  pane.input.value = "edited question";
+  pressEnter(pane);
+  const submission = pane.sent.at(-1);
+  assert.deepEqual(submission, {
+    type: "sendMessage", messageId: submission.messageId, text: "edited question", editingId: original.id, images: [image],
+  });
+  assert.notEqual(submission.messageId, submission.editingId);
+  assert.equal(pane.ui("cancelEditBtn").disabled, true);
+  pane.receive(replay); // Transcript replay alone is not a session reset.
+  startFollowUp(pane);
+  const thinking = pane.messages.querySelector(".thinking");
+  pane.receive({ type: "sendAccepted", messageId: original.id });
+  pane.receive({ type: "sendRejected", messageId: submission.messageId, reason: "Follow-up running" });
+  assert.equal(pane.messages.querySelector(".thinking"), thinking);
+  assert.equal(pane.messages.querySelector(".message.user").textContent, original.content);
+  assert.equal(pane.composer.title, "Stop");
+  assert.equal(pane.input.value, "edited question");
+  assert.equal(pane.ui("editBanner").style.display, "flex");
+  assert.equal(pane.ui("cancelEditBtn").disabled, false);
+  assert.equal(pane.ui("imagePreviewStrip").querySelector("img").src, image.dataUrl);
+  finishFollowUp(pane);
+
+  pressEnter(pane);
+  const retry = pane.sent.at(-1);
+  assert.notEqual(retry.messageId, submission.messageId);
+  assert.equal(retry.editingId, original.id);
+  assert.deepEqual(retry.images, [image]);
+  pane.receive({ type: "sendAccepted", messageId: retry.messageId });
+  assert.equal(pane.input.value, "");
+  assert.equal(pane.ui("imagePreviewStrip").querySelector("img"), null);
+  assert.equal(pane.ui("editBanner").style.display, "none");
+  assert.equal(pane.messages.querySelectorAll(".message.user").length, 1);
+  assert.equal(pane.messages.querySelector(".message.user").textContent, original.content);
+  pane.receive({ type: "historyRestored", messages: [{ ...original, content: retry.text }] });
+  assert.equal(pane.messages.querySelectorAll(".message.user").length, 1);
+  assert.equal(pane.messages.querySelector(".message.user").textContent, retry.text);
+  assert.equal(pane.composer.title, "Stop");
+});
+
+for (const type of ["sessionSwitched", "clearChat"]) {
+  test(`${type} invalidates an in-flight submission without clearing the visible draft`, () => {
+    const pane = setup()();
+    pane.input.value = "keep this draft";
+    pane.receive({ type: "imagesAttached", images: [image] });
+    pane.composer.click();
+    const [oldSubmission] = pane.sent;
+    pane.receive({ type, sessionId: "other-session" });
+    assert.equal(pane.input.readOnly, false);
+    assert.equal(pane.composer.disabled, false);
+    assert.equal(pane.ui("sendStatus").hidden, true);
+    pane.composer.click();
+    const newSubmission = pane.sent.at(-1);
+    assert.notEqual(newSubmission.messageId, oldSubmission.messageId);
+    pane.receive({ type: "sendAccepted", messageId: oldSubmission.messageId });
+    pane.receive({ type: "sendRejected", messageId: oldSubmission.messageId, reason: "old session" });
+    assert.equal(pane.composer.disabled, true);
+    assert.equal(pane.input.value, "keep this draft");
+    assert.equal(pane.ui("imagePreviewStrip").querySelector("img").src, image.dataUrl);
+    assert.equal(pane.messages.querySelector(".message.user"), null);
+    assert.match(pane.ui("sendStatus").textContent, /confirmation/);
+  });
+}
+
+test("a session switch detaches a pending edit from its old target without losing the visible draft", () => {
+  const pane = setup()();
+  const original = { role: "user", id: "original", content: "original question" };
+  pane.receive({ type: "historyRestored", messages: [original] });
+  pane.messages.dispatch("click", { target: pane.messages.querySelector(".edit-btn") });
+  pane.receive({ type: "editAccepted", id: original.id, content: original.content });
+  pane.input.value = "edited question";
+  pane.receive({ type: "imagesAttached", images: [image] });
+  pressEnter(pane);
+  const edit = pane.sent.at(-1);
+  assert.equal(edit.editingId, original.id);
+
+  pane.receive({ type: "sessionSwitched", sessionId: "other-session" });
+  pane.receive({ type: "historyRestored", messages: [] });
+  pane.receive({ type: "sendAccepted", messageId: edit.messageId });
+  assert.equal(pane.ui("editBanner").style.display, "none");
+  assert.equal(pane.input.value, "edited question");
+  assert.equal(pane.ui("imagePreviewStrip").querySelector("img").src, image.dataUrl);
+  pressEnter(pane);
+  const submission = pane.sent.at(-1);
+  assert.deepEqual(submission, { type: "sendMessage", messageId: submission.messageId, text: edit.text, images: [image] });
+  assert.notEqual(submission.messageId, edit.messageId);
 });

@@ -439,8 +439,8 @@
     .copy-btn:hover { background: var(--vscode-button-secondaryHoverBackground); }
     .copy-btn:focus-visible { outline: 1px solid var(--vscode-focusBorder); }
     .copy-btn:disabled { cursor: default; opacity: 0.7; }
-    .copy-status { padding: 4px 12px; font-size: 11px; color: var(--vscode-descriptionForeground); }
-    .copy-status.error { color: var(--vscode-errorForeground); }
+    .copy-status, .send-status { padding: 4px 12px; font-size: 11px; color: var(--vscode-descriptionForeground); }
+    .copy-status.error, .send-status.error { color: var(--vscode-errorForeground); }
 
     /* ── edit button on the most recent user message ── */
     .message.user.editable { padding-right: 34px; }
@@ -590,6 +590,7 @@
       flex-shrink: 0;
     }
     .edit-banner button:hover { background: var(--vscode-toolbar-hoverBackground); }
+    .chat-input button:disabled { opacity: 0.5; cursor: default; }
 
     @keyframes dotPulse {
       0%, 80%, 100% { opacity: 0.3; }
@@ -849,6 +850,7 @@
       <button data-ui="cancelEditBtn">Cancel</button>
     </div>
     <div class="image-preview-strip" data-ui="imagePreviewStrip"></div>
+    <div data-ui="sendStatus" class="send-status" role="status" hidden></div>
     <textarea data-ui="userInput" rows="1"
       placeholder="Ask a question... (Enter to send, Shift+Enter for newline)"></textarea>
     <div class="input-toolbar">
@@ -909,6 +911,8 @@
     var savedDraft = "";    // textarea content before entering edit mode
     var savedImages = [];   // attachments before entering edit mode
     var editPending = false; // true between pencil click and the host's editAccepted
+    var pendingSend = null; // submission awaiting sendAccepted or sendRejected
+    var sendStatus = ui("sendStatus");
 
     // ── selection-safe rendering and clipboard ──
     var deferredRenders = new Set();
@@ -1106,40 +1110,62 @@
     });
 
     // ── send ──
+    function setSendStatus(text, error) {
+      sendStatus.textContent = text;
+      sendStatus.hidden = !text;
+      sendStatus.classList.toggle("error", !!error);
+    }
+
     function sendMessage() {
       var t = textarea.value.trim();
-      if ((!t && attachedImages.length === 0) || isStreaming || editPending) return;
-      var payload;
-      if (editingId) {
-        // Edit confirm: the host replaces the message and regenerates from
-        // there. No local addMsg — the host's historyRestored rebuilds the
-        // transcript with the edited message in place.
-        payload = { type: "sendMessage", messageId: "msg-" + Date.now(), text: t, editingId: editingId };
-        if (attachedImages.length > 0) {
-          payload.images = attachedImages.map(function(img) {
-            return { id: img.id, name: img.name, dataUrl: img.dataUrl, size: img.size };
-          });
-        }
-        editingId = null;
-        hideEditBanner();
-      } else {
-        var mid = "msg-" + Date.now();
-        addMsg("user", t, mid, false, attachedImages.length > 0 ? attachedImages : undefined);
-        payload = { type: "sendMessage", messageId: mid, text: t };
-        if (attachedImages.length > 0) {
-          payload.images = attachedImages.map(function(img) {
-            return { id: img.id, name: img.name, dataUrl: img.dataUrl, size: img.size };
-          });
-        }
+      if ((!t && attachedImages.length === 0) || isStreaming || editPending || pendingSend) return;
+      var payload = { type: "sendMessage", messageId: "msg-" + crypto.randomUUID(), text: t };
+      if (editingId) payload.editingId = editingId;
+      if (attachedImages.length > 0) {
+        payload.images = attachedImages.map(function (img) {
+          return { id: img.id, name: img.name, dataUrl: img.dataUrl, size: img.size };
+        });
       }
+      pendingSend = payload;
+      setSendStatus("Waiting for send confirmation…");
+      refreshComposerControls();
       send(payload);
+    }
+
+    function finishSend(m) {
+      if (!pendingSend || m.messageId !== pendingSend.messageId) return;
+      var submission = pendingSend;
+      pendingSend = null;
+      if (m.type === "sendRejected") {
+        // The host may already be running a background turn. Leave its busy
+        // state, stream, and approvals alone.
+        setSendStatus(m.reason || "Message was not sent. Please try again.", true);
+        refreshComposerControls();
+        return;
+      }
+      setSendStatus("");
       textarea.value = "";
-      autoResize();
-      attachedImages = [];
+      // An attachment picker already open at submit time can still return.
+      // Only remove the images that were actually sent.
+      var sentImageIds = new Set((submission.images || []).map(function (img) { return img.id; }));
+      attachedImages = attachedImages.filter(function (img) { return !sentImageIds.has(img.id); });
       renderImagePreviews();
-      showThinking("Thinking");
+      autoResize();
+      resetEditState();
+      // Plain sends get a bubble only after commit; for edits the host will
+      // replay history with the replacement in place.
       closeStream();
+      if (!submission.editingId) addMsg("user", submission.text, submission.messageId, false, submission.images);
+      showThinking("Thinking", submission.messageId);
       setBusy(true);
+    }
+
+    function resetComposerSubmission() {
+      pendingSend = null;
+      setSendStatus("");
+      // Keep the visible draft, but an edit cannot target the old session.
+      resetEditState();
+      refreshComposerControls();
     }
 
     // ── message editing ──
@@ -1155,7 +1181,7 @@
     }
 
     function startEdit(id) {
-      if (isStreaming || !id || editPending) return;
+      if (isStreaming || !id || editPending || pendingSend) return;
       savedDraft = textarea.value;
       savedImages = attachedImages.slice();
       editingId = id;
@@ -1164,12 +1190,19 @@
       send({ type: "editMessage", id: id });
     }
 
-    function cancelEdit() {
+    function resetEditState() {
       editingId = null;
       editPending = false;
+      savedDraft = "";
+      savedImages = [];
       hideEditBanner();
+    }
+
+    function cancelEdit() {
+      if (!editingId || pendingSend) return;
       textarea.value = savedDraft;
       attachedImages = savedImages;
+      resetEditState();
       renderImagePreviews();
       autoResize();
       textarea.focus();
@@ -1184,7 +1217,7 @@
         var b = el.querySelector(".edit-btn");
         if (b) b.remove();
       });
-      if (isStreaming || els.length === 0) return;
+      if (isStreaming || pendingSend || els.length === 0) return;
       var last = els[els.length - 1];
       if (!last.dataset.msgId) return;
       last.classList.add("editable");
@@ -1380,6 +1413,7 @@
         thumb.appendChild(pic);
         var rm = document.createElement("button");
         rm.className = "remove-btn";
+        rm.disabled = !!pendingSend;
         rm.textContent = "\u00d7";
         rm.title = "Remove " + img.name;
         rm.addEventListener("click", function(e) {
@@ -1392,8 +1426,21 @@
     }
 
     function removeImage(id) {
+      if (pendingSend) return;
       attachedImages = attachedImages.filter(function(img) { return img.id !== id; });
       renderImagePreviews();
+    }
+
+    function refreshComposerControls() {
+      var waiting = !!pendingSend;
+      textarea.readOnly = waiting;
+      attachBtn.disabled = waiting;
+      cancelEditBtn.disabled = waiting;
+      // A host-started turn can still be stopped while a submission is pending.
+      sendBtn.disabled = waiting && !isStreaming;
+      sendBtn.title = isStreaming ? "Stop" : waiting ? "Waiting for send confirmation" : "Send";
+      imagePreviewStrip.querySelectorAll(".remove-btn").forEach(function (btn) { btn.disabled = waiting; });
+      refreshEditButtons();
     }
 
     var sendBtnHtml = sendBtn.innerHTML;
@@ -1402,13 +1449,11 @@
       if (busy) {
         sendBtn.innerHTML = '<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor"><rect x="4" y="4" width="8" height="8" rx="2"/></svg>';
         sendBtn.classList.add("stop-btn");
-        sendBtn.title = "Stop";
       } else {
         sendBtn.innerHTML = sendBtnHtml;
         sendBtn.classList.remove("stop-btn");
-        sendBtn.title = "Send";
       }
-      refreshEditButtons();
+      refreshComposerControls();
       updateStatus(isStreaming, pendingApprovals.size > 0);
     }
 
@@ -1483,7 +1528,7 @@
     });
 
     attachBtn.addEventListener("click", function () {
-      send({ type: "attachImage" });
+      if (!pendingSend) send({ type: "attachImage" });
     });
 
     modelSelect.addEventListener("change", function () {
@@ -1627,13 +1672,20 @@
       if (m.type === "copyResult") {
         finishCopy(m);
 
+      } else if (m.type === "sendAccepted" || m.type === "sendRejected") {
+        finishSend(m);
+
       } else if (m.type === "modelsLoaded") {
         populateModels(m.models, m.activeModel, m.reasoning, m.reasoningOverride);
 
       } else if (m.type === "sessionsLoaded") {
         renderSessions(m.sessions, m.currentSessionId, m.busySessionIds);
 
+      } else if (m.type === "sessionSwitched") {
+        resetComposerSubmission();
+
       } else if (m.type === "clearChat") {
+        resetComposerSubmission();
         resetTranscriptCopyState();
         closeStream();
         hideThinking();
@@ -1641,13 +1693,10 @@
         backgroundJobRows.clear();
         backgroundJobSnapshots.clear();
         stickToBottom = true;
-        editingId = null;
-        editPending = false;
-        hideEditBanner();
         messagesEl.innerHTML = '<div class="empty-state"><svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg><div>Ask anything about your code</div></div>';
 
       } else if (m.type === "historyRestored") {
-        // Clear and rebuild all messages
+        // A replay (including after an accepted edit) is not a session reset.
         resetTranscriptCopyState();
         pendingApprovals.clear();
         updateStatus(isStreaming, false);
@@ -1657,9 +1706,6 @@
         backgroundJobRows.clear();
         renderBackgroundJobs(m.jobs);
         stickToBottom = true;
-        editingId = null;
-        editPending = false;
-        hideEditBanner();
         messagesEl.innerHTML = '';
         var msgs = m.messages || [];
         if (msgs.length === 0) {
@@ -1811,8 +1857,8 @@
         setBusy(false);
         addMsg("error", "Error: " + m.error);
       } else if (m.type === "editAccepted") {
-        // Host confirmed the edit: load the message into the composer.
-        editingId = m.id;
+        // A session reset or Cancel may have invalidated the edit request.
+        if (!editPending || m.id !== editingId) return;
         editPending = false;
         textarea.value = m.content || "";
         attachedImages = (m.images || []).slice();
@@ -1821,11 +1867,8 @@
         showEditBanner();
         if (!root.hidden) textarea.focus();
       } else if (m.type === "editRejected") {
-        // Stale webview state (e.g. the message is no longer the most recent
-        // or a response is streaming). Stay out of edit mode.
-        editingId = null;
-        editPending = false;
-        hideEditBanner();
+        if (!editPending || m.id !== editingId) return;
+        resetEditState();
         addMsg("error", "Can't edit message: " + m.reason);
       } else if (m.type === "imagesAttached") {
         if (m.images && m.images.length > 0) {

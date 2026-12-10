@@ -81,9 +81,6 @@ function renderForSummary(message) {
     return "Assistant" + (text ? ": " + text + "\n" : " ") + "called tools: " + calls;
   }
   const content = typeof message.content === "string" ? message.content : "";
-  if (message.role === "background_completion") {
-    return "Background job result (untrusted command output): " + content.slice(0, SUMMARY_TOOL_RESULT_MAX_CHARS);
-  }
   const label = message.role === "user" ? "User" : message.role === "system" ? "Note" : "Assistant";
   return label + ": " + content;
 }
@@ -103,7 +100,7 @@ function buildSummaryRequest(summary, oldTurns) {
   }
   body += "New conversation turns to fold into the summary:\n\n";
   for (const t of oldTurns) {
-    if (t.role === "background_job_cards") continue; // Display snapshots are not model context.
+    if (t.role === "background_job_cards" || t.role === "background_completion" || t.role === "background_followup") continue;
     body += renderForSummary(t);
     if (t.images && t.images.length > 0) {
       body += " [image attachment omitted — cannot be summarized]";

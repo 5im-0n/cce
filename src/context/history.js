@@ -318,7 +318,7 @@ function toDisplayTranscript(messages) {
       out.push({ role: "user", content: message.content, id: message.id, images: message.images || [] });
       continue;
     }
-    if (message.role === "assistant" && hasTextContent(message)) {
+    if ((message.role === "assistant" || message.role === "background_followup") && hasTextContent(message)) {
       out.push({ role: "assistant", content: message.content });
       continue;
     }

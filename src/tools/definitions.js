@@ -141,8 +141,8 @@ The scan stops after ${MAX_FILES_SCANNED.toLocaleString("en-US")} files; results
       name: "run_command",
       description:
         "Execute a shell command in the workspace root. By default, wait for the command and return stdout and stderr. " +
-        "If background is true, return a job ID immediately and deliver the result separately when the job ends. " +
-        "Keep working on anything that does not need the result. If you need the result to continue, end your reply rather than polling. " +
+        "If background is true, return a job ID immediately and report status and the temporary log path when the job ends. " +
+        "Keep working on anything that does not need the result. End your reply rather than polling; automatic follow-ups report status only and cannot use tools. " +
         "When output is shortened, use read_file on the reported temporary log path for the complete captured stdout and stderr. " +
         "Background jobs belong to the current chat session. Use with caution.",
       parameters: {

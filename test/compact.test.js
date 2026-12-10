@@ -110,6 +110,17 @@ test("buildSummaryRequest labels a retention marker as a note", () => {
   assert.match(req[1].content, /Note: 3 older tool rounds removed/);
 });
 
+test("compaction ignores legacy raw completion output and display-only follow-ups", () => {
+  const msgs = conversation(3);
+  msgs.splice(2, 0,
+    { role: "background_completion", content: "legacy command output ".repeat(2000) },
+    { role: "background_followup", content: "display-only status" });
+  const request = buildSummaryRequest(null, msgs);
+  assert.ok(!request[1].content.includes("legacy command output"));
+  assert.ok(!request[1].content.includes("display-only status"));
+  assert.equal(planCompaction({ systemPrompt: "", messages: msgs, threshold: 1000, keepTurns: 1 }).shouldCompact, false);
+});
+
 // ── planCompaction ──────────────────────────────────────────
 
 test("planCompaction does nothing below the threshold", () => {

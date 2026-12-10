@@ -26,10 +26,11 @@
  * @property {string} role
  * @property {string | Array<ContentPart> | null | undefined} [content]
  * @property {string} [id] - stable id on user messages, used by the edit feature
+ * @property {string} [turnId] - unique revision of a user turn, replaced when it is edited
  * @property {Array<{ id: string, name: string, dataUrl: string, size: number, warning: boolean }>} [images]
  * @property {Array<{ id: string, type?: string, function: { name: string, arguments: string } }>} [tool_calls] - tool-call payload on assistant messages
  * @property {string} [tool_call_id] - which tool call a tool result answers
- * @property {Array<{ job: ArchivedJob, args: string }>} [backgroundJobCards] - display-only shell snapshots
+ * @property {Array<{ job: ArchivedJob, args: string, turnId?: string }>} [backgroundJobCards] - persisted shell snapshots
  * @property {boolean} [notice] - transcript furniture (a retention marker), rendered as a notice line rather than a message
  * @property {number} [removedRounds] - how many tool rounds a notice marker stands in for
  */
@@ -79,6 +80,9 @@ function estimateToolCallTokens(tc) {
  * @returns {number}
  */
 function estimateMessageTokens(msg) {
+  // Job cards and follow-up replies are UI history. Legacy completion entries
+  // may contain raw output; only budgeted metadata derived from cards is sent.
+  if (msg.role === "background_completion" || msg.role === "background_job_cards" || msg.role === "background_followup") return 0;
   let tokens = estimateTextTokens(typeof msg.content === "string" ? msg.content : "");
   for (const img of msg.images || []) {
     tokens += estimateImageTokens(img);
