@@ -153,14 +153,29 @@ Enable only the tools you want the model to have access to:
 | Get Diagnostics | VSCode errors, warnings, hints |
 | Delete File | Remove files or directories |
 | Agent | Spawn parallel sub-agents |
-| Run Command | Execute shell commands |
+| Run Command | Execute shell commands in the foreground or background |
+| Background Job Status | List this session's background jobs, or inspect one by ID (requires Run Command enabled) |
+| Stop Background Job | Stop this session's background job by ID (requires Run Command enabled) |
+
+### Background Commands
+
+`run_command` waits for the command by default. Set `background: true` to get a job ID immediately and let the chat continue without waiting. Both modes have a `timeout` in seconds: it defaults to `120`, and `0` disables the timeout.
+
+Jobs are scoped to the chat session that started them. When **Settings → Tools → Run Command** is enabled, the assistant can use `background_job_status` to list jobs or inspect one by `job_id`, and `stop_background_job` to stop one by `job_id`. These calls need no additional approval: approval to launch a job also covers checking or stopping it in that session. It does not authorize launching another command.
+
+Commands stream stdout and stderr to a temporary log. A truncated foreground result includes the absolute log path before the preview. For background commands the path is available in the `run_command` box, job status, and completion notice; while the job is active the log contains output so far. Use `read_file` with `offset` and `limit`, then the reported `byte_offset` to continue long logs. On normal completion, logs are kept for 24 hours, including across VS Code reloads, and removed by periodic cleanup. Logs can contain anything the command prints, including sensitive data.
+
+When a job ends, its result appears in the chat as a separate event. If the chat is idle, the event wakes the assistant for a follow-up. If the chat is busy, the assistant sees the event in its next tool round or in a follow-up after the current turn ends.
+
+Pressing the chat's **Stop** button suppresses automatic follow-ups from jobs that already exist, but does not kill them. Their results still appear in the original `run_command` box and reach the assistant the next time you send a message. Running jobs are highlighted even when collapsed; expand the box to see recent output or select **Stop job**. Switching sessions in that chat, closing the chat, or reloading the window stops its jobs; switching focus to another open chat does not. Cleanup is best-effort for commands that deliberately detach from the shell's process tree.
 
 ### Tool Approval
 
 Every tool call is gated by an approval policy before it executes:
 
-- **Read-only tools** (Read File, Get Selection, Search Code, List Files, Get Diagnostics) run automatically.
-- **Mutating tools** (Write File, Edit File, Delete File) and **arbitrary tools** (Run Command, Agent, all MCP tools) require your approval.
+- **Read-only tools** (Read File, Get Selection, Search Code, List Files, Get Diagnostics) run automatically by default.
+- **Mutating tools** (Write File, Edit File, Delete File) and **arbitrary tools** (Run Command, Agent, all MCP tools) require your approval by default.
+- **Background job controls** run without prompting for jobs already launched in the current chat session. They have no separate settings.
 - When approval is needed, an **approval card** appears inline in the chat showing the tool name, its arguments, and its risk level, with these choices:
   - **Allow** — run this one call
   - **Allow for this session** — run this tool without asking for the rest of the session *(not offered for MCP tools)*
@@ -207,8 +222,8 @@ More than one conversation can run at the same time. The sidebar chat is the def
 
 - API keys stored in OS keychain via `vscode.SecretStorage` — never in plaintext files
 - Webview never sees API keys
-- `run_command` and `delete_files` are available but disabled by default — enable them explicitly in Settings → Tools
-- Mutating, shell, and MCP tools require inline user approval before executing (see **Tool Approval** above)
+- Use **Settings → Tools** to disable tools you don't want the model to use. Turning off Run Command also hides its background job tools.
+- Mutating, shell, and MCP tools require inline user approval by default (see **Tool Approval** above)
 - Approval cards are answered per chat: one tab cannot approve a tool call for another
 - Sub-agents are blocked from spawning more sub-agents (no recursive agent explosion)
 

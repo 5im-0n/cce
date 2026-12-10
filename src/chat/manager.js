@@ -264,7 +264,9 @@ function createChatManager(context) {
       if (stoppedBy) return;
       stoppedBy = reason;
       agentAbortController.abort();
-      agentChat.abortAll();
+      // A retained agent tab's Stop follows the same rules as a normal chat.
+      // closeChat separately stops all jobs when the tab is actually closed.
+      void agentChat.abortAll({ preserveBackground: true });
     };
     /** @type {OpenChat} */
     const entry = {
@@ -657,9 +659,11 @@ function createChatManager(context) {
     }
 
     await Promise.all(Array.from(subtree, async ([id, member]) => {
+      /** @type {Promise<void> | undefined} */
+      let cleanup;
       try {
         if (member.cancelAgent) member.cancelAgent({ closeTab: false, reason: id === chatId ? reason : "its parent chat closed" });
-        else member.controller.abortAll();
+        cleanup = member.controller.abortAll();
         if (save) await member.controller.saveSession();
       } catch (e) {
         log.appendLine("Chat " + id + ": close failed: " + (e instanceof Error ? e.message : String(e)));
@@ -675,6 +679,8 @@ function createChatManager(context) {
           broadcastSessions();
         }
       }
+      // The pane is already disposed; shutdown still waits for its process cleanup.
+      await cleanup;
     }));
   }
 

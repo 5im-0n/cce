@@ -18,6 +18,10 @@
  */
 
 /**
+ * @typedef {Omit<import("../tools/background-jobs").BackgroundJob, "status"> & {status: import("../tools/background-jobs").BackgroundJob["status"] | "interrupted"}} ArchivedJob
+ */
+
+/**
  * @typedef {Object} ConversationMessage
  * @property {string} role
  * @property {string | Array<ContentPart> | null | undefined} [content]
@@ -25,6 +29,7 @@
  * @property {Array<{ id: string, name: string, dataUrl: string, size: number, warning: boolean }>} [images]
  * @property {Array<{ id: string, type?: string, function: { name: string, arguments: string } }>} [tool_calls] - tool-call payload on assistant messages
  * @property {string} [tool_call_id] - which tool call a tool result answers
+ * @property {Array<{ job: ArchivedJob, args: string }>} [backgroundJobCards] - display-only shell snapshots
  * @property {boolean} [notice] - transcript furniture (a retention marker), rendered as a notice line rather than a message
  * @property {number} [removedRounds] - how many tool rounds a notice marker stands in for
  */

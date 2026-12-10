@@ -183,6 +183,36 @@
     }
     .chat-messages .empty-state svg { opacity: 0.35; }
 
+    /* ── inline background jobs ── */
+    .tool-call.background-active { border-inline-start: 3px solid var(--vscode-progressBar-background, var(--vscode-focusBorder)); }
+    .tool-call.background-active > summary .background-job-label { color: var(--vscode-textLink-foreground); }
+    .background-job-label { margin-inline-start: 8px; font-weight: 600; }
+    .background-job { padding: 6px 10px; border-top: 1px solid var(--vscode-sideBarSectionHeader-border); }
+    .background-job-header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .background-job-status { flex: 1; color: var(--vscode-descriptionForeground); overflow-wrap: anywhere; }
+    .background-job-log { margin: 4px 0; color: var(--vscode-descriptionForeground); overflow-wrap: anywhere; }
+    .background-job button {
+      padding: 2px 6px;
+      border: 1px solid var(--vscode-button-border, transparent);
+      border-radius: 4px;
+      background: var(--vscode-button-secondaryBackground, var(--vscode-button-background));
+      color: var(--vscode-button-secondaryForeground, var(--vscode-button-foreground));
+      font: inherit;
+      cursor: pointer;
+    }
+    .background-job button:hover { background: var(--vscode-button-secondaryHoverBackground, var(--vscode-button-hoverBackground)); }
+    .background-job button:focus-visible, .background-job summary:focus-visible { outline: 1px solid var(--vscode-focusBorder); }
+    .background-job summary { cursor: pointer; }
+    .background-job pre {
+      padding: 4px 6px;
+      max-height: 160px;
+      overflow: auto;
+      background: var(--vscode-textCodeBlock-background);
+      font-family: var(--vscode-editor-font-family);
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+
     /* ── input ── */
     .chat-input {
       border-top: 1px solid var(--vscode-sideBarSectionHeader-border);
@@ -1169,10 +1199,11 @@
     }
 
     // ── thinking indicator ──
-    function showThinking(label) {
+    function showThinking(label, messageId) {
       hideThinking();
       thinkingEl = document.createElement("div");
       thinkingEl.className = "thinking";
+      if (messageId) thinkingEl.dataset.msgId = messageId;
       thinkingEl.innerHTML =
         "<span>" + escH(label) + "</span>" +
         "<span class='dots'><span></span><span></span><span></span></span>";
@@ -1449,6 +1480,108 @@
       sessionList.style.display = "none";
     });
 
+    // ── background jobs ──
+    var backgroundJobRows = new Map();
+    var backgroundJobSnapshots = new Map();
+    // The host sends tails, but keep the display bounded even if a snapshot is oversized.
+    var JOB_TAIL_LIMIT = 4000;
+
+    function createJobElement(parent, tag, className, text) {
+      var el = document.createElement(tag);
+      if (className) el.className = className;
+      if (text) el.textContent = text;
+      parent.appendChild(el);
+      return el;
+    }
+
+    function bindBackgroundJob(box, jobId, savedJob) {
+      if (backgroundJobRows.has(jobId)) return;
+      var label = createJobElement(box.querySelector("summary"), "span", "background-job-label");
+      var result = box.querySelector(".tool-body.result");
+      if (result) result.remove();
+      var row = createJobElement(box, "div", "background-job");
+      var header = createJobElement(row, "div", "background-job-header");
+      var status = createJobElement(header, "div", "background-job-status");
+      var stop = createJobElement(header, "button", "", "Stop job");
+      stop.type = "button";
+      stop.addEventListener("click", function () {
+        if (!stop.hidden) send({ type: "stopBackgroundJob", jobId: jobId });
+      });
+      var log = createJobElement(row, "div", "background-job-log");
+      var output = createJobElement(row, "div");
+      function createStream(name) {
+        var stream = createJobElement(output, "div");
+        createJobElement(stream, "div", "", name);
+        return { stream: stream, text: createJobElement(stream, "pre") };
+      }
+      var view = { box: box, label: label, stop: stop, status: status, job: savedJob, output: output, log: log,
+        stdout: createStream("stdout"), stderr: createStream("stderr") };
+      backgroundJobRows.set(jobId, view);
+      renderBackgroundJob(view, backgroundJobSnapshots.get(jobId));
+    }
+
+    function renderJobTail(view, tail, truncated) {
+      tail = typeof tail === "string" ? tail : "";
+      var text = tail.slice(-JOB_TAIL_LIMIT);
+      if (truncated || tail.length > JOB_TAIL_LIMIT) {
+        text = "[Output truncated]\n" + text.replace(/^[\uDC00-\uDFFF]/, "");
+      }
+      view.stream.hidden = !text;
+      if (view.text.textContent !== text) view.text.textContent = text;
+    }
+
+    function renderBackgroundJob(view, live) {
+      var job = live || view.job || {};
+      if (live) view.job = live;
+      var active = Boolean(live && (job.status === "running" || job.status === "stopping"));
+      var state = !active && (job.status === "running" || job.status === "stopping") ? "interrupted" : job.status;
+      var label = { running: "Running", stopping: "Stopping", exited: "Exited", failed: "Failed",
+        timed_out: "Timed out", cancelled: "Cancelled", interrupted: "Interrupted" }[state] || "Background";
+      if (state === "exited" && Number.isFinite(job.exitCode)) label += " " + job.exitCode;
+      if (view.label.textContent !== label) view.label.textContent = label;
+      if (active) view.box.classList.add("background-active");
+      else view.box.classList.remove("background-active");
+      var parts = [];
+      if (Number.isFinite(job.elapsedSeconds)) parts.push(Number(job.elapsedSeconds.toFixed(1)) + "s elapsed");
+      if (Number.isFinite(job.timeoutSeconds)) parts.push(job.timeoutSeconds === 0 ? "No timeout" : job.timeoutSeconds + "s timeout");
+      var statusText = parts.join(" · ");
+      if (view.status.textContent !== statusText) view.status.textContent = statusText;
+      view.stop.hidden = !live || state !== "running";
+      view.stop.setAttribute("aria-label", "Stop job: " + (job.command || "run_command"));
+      var logText = job.logPath
+        ? (job.logIncomplete || state === "interrupted" ? "Partial output log: " : active ? "Output so far: " : "Full stdout and stderr: ") + job.logPath
+        : job.logIncomplete ? "Output log unavailable." : "";
+      if (view.log.textContent !== logText) view.log.textContent = logText;
+      view.log.hidden = !logText;
+      renderJobTail(view.stdout, job.stdoutTail, job.stdoutTruncated);
+      renderJobTail(view.stderr, job.stderrTail, job.stderrTruncated);
+      view.output.hidden = view.stdout.stream.hidden && view.stderr.stream.hidden;
+    }
+
+    function renderBackgroundJobs(jobs) {
+      backgroundJobSnapshots.clear();
+      if (Array.isArray(jobs)) jobs.forEach(function (job) {
+        if (job && typeof job.id === "string" && job.id) backgroundJobSnapshots.set(job.id, job);
+      });
+      backgroundJobRows.forEach(function (view, id) {
+        renderBackgroundJob(view, backgroundJobSnapshots.get(id));
+      });
+    }
+
+    function appendToolBox(name, args) {
+      var box = document.createElement("details");
+      box.className = "tool-call";
+      box.open = false;
+      var summary = createJobElement(box, "summary");
+      createJobElement(summary, "span", "tool-name", name);
+      createJobElement(box, "div", "tool-body args", args);
+      messagesEl.appendChild(box);
+      box.addEventListener("toggle", function () {
+        if (box.open && !selectingTranscript && !selectionIntersects(messagesEl)) box.scrollIntoView({ block: "nearest" });
+      });
+      return box;
+    }
+
     // ── host messages ──
     function receive(m) {
 
@@ -1466,6 +1599,8 @@
         closeStream();
         hideThinking();
         toolBoxes = {};
+        backgroundJobRows.clear();
+        backgroundJobSnapshots.clear();
         stickToBottom = true;
         editingId = null;
         editPending = false;
@@ -1480,6 +1615,8 @@
         closeStream();
         hideThinking();
         toolBoxes = {};
+        backgroundJobRows.clear();
+        renderBackgroundJobs(m.jobs);
         stickToBottom = true;
         editingId = null;
         editPending = false;
@@ -1494,6 +1631,8 @@
               addMsg('user', msg.content, msg.id, false, msg.images);
             } else if (msg.role === 'assistant') {
               addMsg('assistant', msg.content);
+            } else if (msg.role === 'background_job' && msg.job && msg.job.id) {
+              bindBackgroundJob(appendToolBox("run_command", msg.args), msg.job.id, msg.job);
             } else if (msg.notice) {
               // A marker in place of tool rounds the host dropped to stay
               // within the context budget — the transcript no longer has them.
@@ -1528,20 +1667,13 @@
         // that the final toolCall replaces with the actual result.
         hideThinking();
         closeStream();
-        var tc = document.createElement("details");
-        tc.className = "tool-call running";
-        tc.open = false;
-        tc.innerHTML =
-          "<summary><span class=tool-name>" + escH(m.toolName) + "</span></summary>" +
-          "<div class='tool-body args'>" + escH(m.args || "") + "</div>" +
-          "<div class='tool-body result'><span class='running-text'>" + escH(m.runningText) + "</span><span class='dots'><span></span><span></span><span></span></span></div>";
-        messagesEl.appendChild(tc);
+        var tc = appendToolBox(m.toolName, m.args);
+        tc.classList.add("running");
+        var body = createJobElement(tc, "div", "tool-body result");
+        createJobElement(body, "span", "running-text", m.runningText);
+        var dots = createJobElement(body, "span", "dots");
+        for (var i = 0; i < 3; i++) createJobElement(dots, "span");
         if (m.toolId) toolBoxes[m.toolId] = tc;
-        // Opening a box expands it below the fold: bring it (and whatever
-        // follows it) into view instead of leaving the view stuck.
-        tc.addEventListener("toggle", function () {
-          if (tc.open && !selectingTranscript && !selectionIntersects(messagesEl)) tc.scrollIntoView({ block: "nearest" });
-        });
         scrollToBottom();
       } else if (m.type === "toolDelta") {
         // Live progress for long-running tools (e.g. search_code) lands in
@@ -1555,25 +1687,18 @@
         hideThinking();
         closeStream();
         var tc = m.toolId && toolBoxes[m.toolId];
-        if (tc) {
-          // Finalize the box that toolStart already opened.
-          delete toolBoxes[m.toolId];
-          tc.classList.remove("running");
-          var resultBody = tc.querySelector(".tool-body.result");
-          resultBody.textContent = m.result || "(no output)";
+        if (m.toolId) delete toolBoxes[m.toolId];
+        if (m.backgroundJobId && backgroundJobRows.has(m.backgroundJobId)) {
+          if (tc) tc.remove();
+          return; // A history replay already rebuilt this job's box.
+        }
+        if (!tc) tc = appendToolBox(m.toolName, m.args);
+        tc.classList.remove("running");
+        if (m.backgroundJobId) {
+          bindBackgroundJob(tc, m.backgroundJobId);
         } else {
-          // Fallback (e.g. webview reloaded mid-tool): build the box fresh.
-          tc = document.createElement("details");
-          tc.className = "tool-call";
-          tc.open = false;
-          tc.innerHTML =
-            "<summary><span class=tool-name>" + escH(m.toolName) + "</span></summary>" +
-            "<div class='tool-body args'>" + escH(m.args || "") + "</div>" +
-            "<div class='tool-body result'>" + escH(m.result || "(no output)") + "</div>";
-          messagesEl.appendChild(tc);
-          tc.addEventListener("toggle", function () {
-            if (tc.open && !selectingTranscript && !selectionIntersects(messagesEl)) tc.scrollIntoView({ block: "nearest" });
-          });
+          var resultBody = tc.querySelector(".tool-body.result") || createJobElement(tc, "div", "tool-body result");
+          resultBody.textContent = m.result || "(no output)";
         }
         scrollToBottom();
       } else if (m.type === "toolStatus") {
@@ -1596,6 +1721,15 @@
         renderApprovalRequest(m);
       } else if (m.type === "approvalResolved") {
         resolveApproval(m.approvalId, m.reason);
+      } else if (m.type === "backgroundJobsChanged") {
+        renderBackgroundJobs(m.jobs);
+      } else if (m.type === "backgroundTurnStarted") {
+        // A host-started follow-up has no user bubble or composer submission.
+        closeStream();
+        var emptyState = messagesEl.querySelector(".empty-state");
+        if (emptyState) emptyState.remove();
+        showThinking("Thinking", m.messageId);
+        setBusy(true);
       } else if (m.type === "userMessage") {
         addMsg("user", m.text, m.messageId);
       } else if (m.type === "partialResponse") {

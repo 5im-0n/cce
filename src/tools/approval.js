@@ -7,6 +7,8 @@
  *   - "deny"  → never executes; the model gets a denial result
  *
  * Resolution priority:
+ *   - Background job tools: always auto. The executor scopes access to jobs
+ *     created by approved commands in the current chat session.
  *   - MCP tools (mcp__<serverId>__<toolName>): server-level approval.
  *     Session server approval > persisted server mode > default (ask).
  *     Per-tool overrides are ignored — approval is managed globally
@@ -24,13 +26,23 @@ const READ_TOOLS = new Set([
   "search_code",
   "list_files",
   "get_diagnostics",
+  "background_job_status",
 ]);
 
-/** Tools that modify the workspace (files). */
-const MODIFY_TOOLS = new Set(["write_file", "edit_file", "delete_files"]);
+/** Tools that modify workspace files or background job state. */
+const MODIFY_TOOLS = new Set(["write_file", "edit_file", "delete_files", "stop_background_job"]);
 
 /** Tools with arbitrary/unbounded side effects (shell, sub-agents). */
 const DANGEROUS_TOOLS = new Set(["run_command", "agent"]);
+
+/**
+ * Whether a tool only manages existing, session-owned background jobs.
+ * @param {string} toolName
+ * @returns {boolean}
+ */
+function isBackgroundJobTool(toolName) {
+  return toolName === "background_job_status" || toolName === "stop_background_job";
+}
 
 /**
  * Classify a tool by risk level.
@@ -46,12 +58,12 @@ function classifyTool(toolName) {
 }
 
 /**
- * Default approval mode for a tool when the user has not overridden it.
+ * Default approval mode for a tool, independent of user overrides.
  * @param {string} toolName
  * @returns {"auto"|"ask"}
  */
 function defaultMode(toolName) {
-  return classifyTool(toolName) === "read" ? "auto" : "ask";
+  return isBackgroundJobTool(toolName) || classifyTool(toolName) === "read" ? "auto" : "ask";
 }
 
 /**
@@ -84,6 +96,7 @@ function getMcpServerId(toolName) {
  * @returns {"auto"|"ask"|"deny"}
  */
 function resolveMode(toolName, sessionApprovals, persistedModes, serverModes, sessionServerApprovals) {
+  if (isBackgroundJobTool(toolName)) return "auto";
   const serverId = getMcpServerId(toolName);
   if (serverId) {
     // Session approval is scoped to the whole server for MCP tools.
@@ -108,7 +121,7 @@ function riskLabel(risk) {
     case "read":
       return "Read-only";
     case "modify":
-      return "Modifies files";
+      return "Modifies state";
     case "dangerous":
       return "Arbitrary execution";
     default:
@@ -116,4 +129,4 @@ function riskLabel(risk) {
   }
 }
 
-module.exports = { APPROVAL_TIMEOUT_MS, classifyTool, defaultMode, getMcpServerId, resolveMode, riskLabel };
+module.exports = { APPROVAL_TIMEOUT_MS, classifyTool, defaultMode, getMcpServerId, isBackgroundJobTool, resolveMode, riskLabel };

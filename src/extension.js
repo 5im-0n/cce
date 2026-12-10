@@ -4,6 +4,7 @@ const log = require("./config/log").get();
 const processManager = require("./mcp/processManager");
 const { createChatManager } = require("./chat/manager");
 const { whenIdle } = require("./config/sessionStore");
+const { startCommandLogCleanup } = require("./tools/command-log");
 
 /**
  * Extension entry point.
@@ -24,6 +25,7 @@ function activate(context) {
   log.appendLine("CCE activating\u2026");
 
   Settings.init(context);
+  context.subscriptions.push(startCommandLogCleanup());
 
   // Delete sessions older than the configured max age
   void Settings.deleteExpiredSessions().catch((e) => {

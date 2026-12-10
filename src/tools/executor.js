@@ -1,7 +1,13 @@
 const vscode = require("vscode");
 const path = require("path");
-const cp = require("child_process");
+const fs = require("fs");
 const { MCP_DIAGNOSTICS_SCHEME } = require("../config/mcp-diagnostics-editor");
+const { DEFAULT_TIMEOUT_SECONDS, startShellCommand } = require("./background-jobs");
+const { isCommandLogPath } = require("./command-log");
+
+/** @typedef {ReturnType<typeof import("./background-jobs").createBackgroundJobs>} BackgroundJobs */
+/** @typedef {{backgroundJobs: BackgroundJobs, trackBackground?: () => () => void,
+ * onBackgroundStarted?: (job: import("./background-jobs").BackgroundJob) => void}} ExecutorOptions */
 
 /**
  * Execute a tool call and return its result as a string.
@@ -14,15 +20,16 @@ const { MCP_DIAGNOSTICS_SCHEME } = require("../config/mcp-diagnostics-editor");
  * @param {(scanned: number, total: number) => void} [onProgress] - live
  *   progress callback for long-running tools (search_code); the caller posts
  *   it to the webview as toolStatus
+ * @param {ExecutorOptions} [options] - chat-owned background jobs and optional activity tracker
  * @returns {Promise<string>}
  */
-async function executeToolCall(toolName, args, signal, onProgress) {
+async function executeToolCall(toolName, args, signal, onProgress, options) {
   signal?.throwIfAborted();
   const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || "";
 
   switch (toolName) {
     case "read_file":
-      return readFile(workspaceRoot, args.path, args.offset, args.limit);
+      return readFile(workspaceRoot, args.path, args.offset, args.limit, signal, args.byte_offset);
 
     case "write_file":
       return writeFile(workspaceRoot, args.path, args.content);
@@ -46,7 +53,13 @@ async function executeToolCall(toolName, args, signal, onProgress) {
       return getDiagnostics(workspaceRoot, args.path);
 
     case "run_command":
-      return runCommand(workspaceRoot, args.command, args.cwd, signal);
+      return runCommand(workspaceRoot, args, signal, options);
+
+    case "background_job_status":
+      return backgroundJobStatus(args.job_id, options?.backgroundJobs);
+
+    case "stop_background_job":
+      return stopBackgroundJob(args.job_id, options?.backgroundJobs);
 
     default:
       return `Unknown tool: ${toolName}`;
@@ -54,6 +67,72 @@ async function executeToolCall(toolName, args, signal, onProgress) {
 }
 
 // ── tool implementations ───────────────────────────────────
+
+const LOG_PAGE_BYTES = 32 * 1024;
+
+/**
+ * Read a bounded page of a live or finished command log. A byte continuation
+ * also works for a single giant line. Never read beyond the size at dispatch.
+ * @param {string} filePath
+ * @param {number} size
+ * @param {number} start - Zero-based starting line if there is no byte offset.
+ * @param {number} limit
+ * @param {AbortSignal} [signal]
+ * @param {number} [byteOffset]
+ * @returns {Promise<string>}
+ */
+async function readCommandLog(filePath, size, start, limit, signal, byteOffset) {
+  if (byteOffset !== undefined && (!Number.isSafeInteger(byteOffset) || byteOffset < 0 || start > 0)) {
+    return "Error: byte_offset must be a non-negative integer; use it instead of offset.";
+  }
+  const file = await fs.promises.open(filePath, "r");
+  try {
+    const buffer = Buffer.alloc(LOG_PAGE_BYTES);
+    let pos = byteOffset ?? 0;
+    let skipped = 0;
+    while (byteOffset === undefined && skipped < start && pos < size) {
+      signal?.throwIfAborted();
+      const { bytesRead } = await file.read(buffer, 0, Math.min(buffer.length, size - pos), pos);
+      if (!bytesRead) break;
+      const chunk = buffer.subarray(0, bytesRead);
+      let end = -1;
+      while (skipped < start && (end = chunk.indexOf(10, end + 1)) !== -1) skipped++;
+      pos += skipped === start ? end + 1 : bytesRead;
+    }
+    if (pos >= size || (byteOffset === undefined && skipped < start)) return `File: ${filePath}\n(no output in requested range)`;
+    signal?.throwIfAborted();
+    const pageSize = Math.min(buffer.length, size - pos);
+    let bytesRead = 0;
+    while (bytesRead < pageSize) {
+      signal?.throwIfAborted();
+      const read = await file.read(buffer, bytesRead, pageSize - bytesRead, pos + bytesRead);
+      if (!read.bytesRead) break;
+      bytesRead += read.bytesRead;
+    }
+    const chunk = buffer.subarray(0, bytesRead);
+    let end = -1;
+    for (let line = 0; line < limit; line++) {
+      end = chunk.indexOf(10, end + 1);
+      if (end === -1) break;
+    }
+    let length = end === -1 ? chunk.length : end + 1;
+    if (length === buffer.length && pos + length < size) {
+      // Cut before a UTF-8 character split across the page boundary.
+      let lead = length - 1;
+      while (lead > length - 4 && (chunk[lead] & 0xc0) === 0x80) lead--;
+      const byte = chunk[lead];
+      const width = byte >= 0xf0 && byte <= 0xf4 ? 4 : byte >= 0xe0 && byte < 0xf0 ? 3 : byte >= 0xc2 && byte < 0xe0 ? 2 : 1;
+      if (length - lead < width) length = lead;
+    }
+    const next = pos + length;
+    const footer = next < size && length > 0
+      ? `\n[More captured output: call read_file with byte_offset: ${next} to continue.]` : "";
+    const data = chunk.toString("utf8", 0, length);
+    return `File: ${filePath} (bytes ${pos}–${next}, end exclusive)\n${data}${footer}`;
+  } finally {
+    await file.close();
+  }
+}
 
 /**
  * Explain what a partial read left out, as one trailing line. A model that
@@ -85,11 +164,12 @@ function describeUnreadRange(readStart, readEnd, totalLines) {
  * @param {string} filePath
  * @param {number} [offset] - 1-based line number to start from (default 1)
  * @param {number} [limit] - Lines to read (default 500, maximum 2000)
- * @returns {string}
+ * @param {AbortSignal} [signal]
+ * @param {number} [byteOffset] - Zero-based continuation for managed command logs only.
+ * @returns {Promise<string>}
  */
-function readFile(root, filePath, offset, limit) {
+async function readFile(root, filePath, offset, limit, signal, byteOffset) {
   const fullPath = path.resolve(root, filePath);
-  const fs = require("fs");
   if (!fs.existsSync(fullPath)) {
     return `Error: file not found: ${filePath}`;
   }
@@ -97,17 +177,21 @@ function readFile(root, filePath, offset, limit) {
   if (stat.isDirectory()) {
     return `Error: path is a directory: ${filePath}`;
   }
-  const content = fs.readFileSync(fullPath, "utf-8");
-  const lines = content.split("\n");
-  const totalLines = lines.length;
-
   const start = typeof offset === "number" && Number.isFinite(offset) && offset > 0
     ? Math.max(1, Math.floor(offset)) - 1 : 0;
   const lineLimit = typeof limit === "number" && Number.isFinite(limit) && limit > 0
     ? Math.min(2000, Math.max(1, Math.floor(limit))) : 500;
-  const end = Math.min(start + lineLimit, totalLines);
-  const slice = lines.slice(start, end);
+  if (isCommandLogPath(fullPath) && stat.isFile()) {
+    return readCommandLog(fullPath, stat.size, start, lineLimit, signal, byteOffset);
+  }
+  if (byteOffset !== undefined) return "Error: byte_offset is only supported for temporary command logs.";
+  const lines = fs.readFileSync(fullPath, "utf-8").split("\n");
+  return formatFileRange(filePath, start, lines.length, lines.slice(start, start + lineLimit));
+}
 
+/** @param {string} filePath @param {number} start @param {number} totalLines @param {string[]} slice */
+function formatFileRange(filePath, start, totalLines, slice) {
+  const end = start + slice.length;
   // Number the lines
   const numbered = slice.map((l, i) => `${start + i + 1}: ${l}`).join("\n");
 
@@ -455,79 +539,95 @@ function formatDiagnostics(filePath, diags) {
 }
 
 /**
- * Execute a shell command.
- *
- * Honors the abort signal: on cancel the child process tree is killed
- * (plain `child.kill()` would only kill `cmd.exe`, orphaning grandchildren
- * like `ping`), and the promise rejects with an AbortError so the chat loop
- * stops and finalizes the tool box instead of hanging on "Running …".
- *
+ * Execute a shell command, or hand it off to the chat's background registry.
  * @param {string} root
- * @param {string} command
- * @param {string} [cwd] - Working directory relative to root
+ * @param {{command?: unknown, cwd?: unknown, timeout?: unknown, background?: unknown}} args
  * @param {AbortSignal} [signal]
+ * @param {ExecutorOptions} [options]
  * @returns {Promise<string>}
  */
-function runCommand(root, command, cwd, signal) {
-  return new Promise((resolve, reject) => {
-    const workingDir = cwd ? path.resolve(root, cwd) : root;
+async function runCommand(root, { command, cwd, timeout, background }, signal, options) {
+  if (typeof command !== "string" || !command.trim() || command.includes("\0")) {
+    return "Error: command must be a non-empty shell command.";
+  }
+  if (cwd !== undefined && (typeof cwd !== "string" || cwd.includes("\0"))) {
+    return "Error: cwd must be a directory path.";
+  }
+  if (background !== undefined && typeof background !== "boolean") {
+    return "Error: background must be a boolean.";
+  }
+  const timeoutSeconds = timeout === undefined ? DEFAULT_TIMEOUT_SECONDS : timeout;
+  if (typeof timeoutSeconds !== "number" || !Number.isFinite(timeoutSeconds) || timeoutSeconds < 0) {
+    return "Error: timeout must be a finite, non-negative number of seconds (0 disables it).";
+  }
+  const commandOptions = { command, cwd: cwd ? path.resolve(root, cwd) : root, timeoutSeconds };
+  signal?.throwIfAborted();
+  if (background) {
+    if (!options?.backgroundJobs) return "Error: background jobs are not available in this chat.";
+    const started = options.backgroundJobs.start(commandOptions, options.trackBackground);
+    if ("error" in started) return `Error: ${started.error}`;
+    // Do not subscribe to the turn's signal once the job has been accepted.
+    options.onBackgroundStarted?.(started.job);
+    return JSON.stringify(started.job);
+  }
 
-    const child = cp.exec(
-      command,
-      {
-        cwd: workingDir,
-        timeout: 30000,
-        maxBuffer: 1024 * 1024,
-        windowsHide: true,
-      },
-      (err, stdout, stderr) => {
-        if (signal) signal.removeEventListener("abort", onAbort);
-        let out = "";
-        if (stdout) out += stdout;
-        if (stderr) out += (out ? "\n" : "") + stderr;
-        if (err && !out) out = `Command failed: ${err.message}`;
-        resolve(limitText(out, 4000) || "(no output)");
+  const running = startShellCommand(commandOptions);
+  /** @type {() => void} */
+  let onAbort = () => {};
+  try {
+    const { status, exitCode, stdout, stderr, logPath, logIncomplete } = await (signal ? Promise.race([
+      running.done,
+      new Promise((_, reject) => {
+        onAbort = () => {
+          running.stop("cancelled");
+          reject(abortError());
+        };
+        if (signal.aborted) onAbort();
+        else signal.addEventListener("abort", onAbort, { once: true });
+      }),
+    ]) : running.done);
+    let output = [stdout.text, stderr.text].filter(Boolean).join("\n");
+    const truncated = stdout.truncated || stderr.truncated || output.length > 4000;
+    if (!output && exitCode !== null && exitCode !== 0) output = `Command failed with exit code ${exitCode}.`;
+    const sections = [];
+    if (status === "timed_out") sections.push(`Command timed out after ${timeoutSeconds} seconds.`);
+    if (truncated) sections.push("Output preview truncated.");
+    if (truncated || logIncomplete) {
+      if (logPath) {
+        sections.push(`${logIncomplete ? "Partial output (log incomplete)" : "Full stdout and stderr"}: ${logPath}`);
+        sections.push("Use read_file to read the temporary log (retained for 24 hours); continue with the reported byte_offset.");
+      } else {
+        sections.push("Output log unavailable.");
       }
-    );
-
-    function onAbort() {
-      if (child.pid !== undefined) killProcessTree(child.pid);
-      reject(abortError());
     }
-
-    if (signal) {
-      if (signal.aborted) {
-        // Already cancelled before the child even spawned
-        if (child.pid !== undefined) killProcessTree(child.pid);
-        reject(abortError());
-        return;
-      }
-      signal.addEventListener("abort", onAbort, { once: true });
-    }
-  });
+    if (output || sections.length === 0) sections.push(limitText(output, 4000) || "(no output)");
+    return sections.join("\n");
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
+  }
 }
 
-/**
- * Kill a child process and its entire process tree.
- * @param {number} pid
- */
-function killProcessTree(pid) {
-  if (!pid) return;
-  if (process.platform === "win32") {
-    // taskkill /T kills the whole tree (/F force-kills); child.kill() alone
-    // would leave grandchildren (e.g. `ping` under `cmd /c`) running.
-    cp.exec(`taskkill /pid ${pid} /T /F`, { windowsHide: true }, () => {});
-  } else {
-    try {
-      process.kill(-pid, "SIGTERM");
-    } catch {
-      try {
-        process.kill(pid, "SIGTERM");
-      } catch {
-        // Process already gone
-      }
-    }
+/** @param {unknown} id @param {BackgroundJobs} [jobs] @returns {string} */
+function backgroundJobStatus(id, jobs) {
+  if (id !== undefined && (typeof id !== "string" || !id.trim())) return "Error: job_id must be a non-empty string.";
+  if (!jobs) return "Error: background jobs are not available in this chat.";
+  if (id === undefined) {
+    // Keep the list compact so the model can see all the IDs. Inspect an
+    // individual job to retrieve its full command and both output tails.
+    return JSON.stringify(jobs.list().map(({ id, command, status, exitCode, elapsedSeconds, timeoutSeconds }) => ({
+      id, command: limitText(command, 120), status, exitCode, elapsedSeconds, timeoutSeconds,
+    })));
   }
+  const job = jobs.list().find((job) => job.id === id);
+  return job ? JSON.stringify(job) : "Error: background job not found.";
+}
+
+/** @param {unknown} id @param {BackgroundJobs} [jobs] @returns {string} */
+function stopBackgroundJob(id, jobs) {
+  if (typeof id !== "string" || !id.trim()) return "Error: job_id must be a non-empty string.";
+  if (!jobs) return "Error: background jobs are not available in this chat.";
+  if (!jobs.stop(id)) return "Error: background job not found or no longer running.";
+  return `Stopping background job ${id}.`;
 }
 
 // ── helpers ────────────────────────────────────────────────

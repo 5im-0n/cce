@@ -1,5 +1,6 @@
 const { describeShellForModel } = require("./shellInfo");
 const { MAX_MATCHES, MAX_FILES_SCANNED } = require("./search");
+const { isBackgroundJobTool } = require("./approval");
 
 /**
  * @typedef {Object} ToolDefinition
@@ -24,13 +25,13 @@ const TOOL_DEFINITIONS = [
     function: {
       name: "read_file",
       description:
-        "Read a file from the workspace. Returns line numbers and complete line content. Reads 500 lines by default, up to 2000 lines per call. Use offset/limit to read other ranges.",
+        "Read a workspace file or a temporary command log. For workspace files, returns complete numbered lines (default 500, maximum 2000). For command logs, returns a bounded page and a byte_offset to continue if more output is available.",
       parameters: {
         type: "object",
         properties: {
           path: {
             type: "string",
-            description: "Path to the file, relative to the workspace root",
+            description: "Path relative to the workspace root, or the absolute path of a temporary command output log.",
           },
           offset: {
             type: "number",
@@ -38,7 +39,12 @@ const TOOL_DEFINITIONS = [
           },
           limit: {
             type: "number",
-            description: "Maximum number of lines to read. Defaults to 500; capped at 2000.",
+            description: "Maximum number of lines to read. Defaults to 500; capped at 2000. Temporary command logs also have a byte limit per page.",
+          },
+          byte_offset: {
+            type: "number",
+            minimum: 0,
+            description: "Temporary command logs only: use the byte_offset from a previous result to continue reading, instead of offset.",
           },
         },
         required: ["path"],
@@ -134,7 +140,11 @@ The scan stops after ${MAX_FILES_SCANNED.toLocaleString("en-US")} files; results
     function: {
       name: "run_command",
       description:
-        "Execute a shell command in the workspace root. Returns stdout and stderr. Use with caution.",
+        "Execute a shell command in the workspace root. By default, wait for the command and return stdout and stderr. " +
+        "If background is true, return a job ID immediately and deliver the result separately when the job ends. " +
+        "Keep working on anything that does not need the result. If you need the result to continue, end your reply rather than polling. " +
+        "When output is shortened, use read_file on the reported temporary log path for the complete captured stdout and stderr. " +
+        "Background jobs belong to the current chat session. Use with caution.",
       parameters: {
         type: "object",
         properties: {
@@ -147,8 +157,52 @@ The scan stops after ${MAX_FILES_SCANNED.toLocaleString("en-US")} files; results
             description:
               "Working directory for the command. Defaults to workspace root.",
           },
+          background: {
+            type: "boolean",
+            default: false,
+            description: "Start a background job instead of waiting for the command. Defaults to false.",
+          },
+          timeout: {
+            type: "number",
+            minimum: 0,
+            default: 120,
+            description: "Timeout in seconds for either mode. Defaults to 120 seconds. Set to 0 to disable the timeout.",
+          },
         },
         required: ["command"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "background_job_status",
+      description: "Check the status of background commands in the current chat session.",
+      parameters: {
+        type: "object",
+        properties: {
+          job_id: {
+            type: "string",
+            description: "Job ID returned by run_command. Omit to list background jobs in this session.",
+          },
+        },
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "stop_background_job",
+      description: "Stop a running background command in the current chat session.",
+      parameters: {
+        type: "object",
+        properties: {
+          job_id: {
+            type: "string",
+            description: "Job ID returned by run_command.",
+          },
+        },
+        required: ["job_id"],
       },
     },
   },
@@ -267,6 +321,8 @@ function getEnabledDefinitions(enabledTools, agentCapacity) {
     const name = t.function.name;
     // Agent tool is off by default (experimental) — requires explicit opt-in
     if (name === "agent") return enabledTools[name] === true;
+    // Job controls are enabled by the same toggle as the shell command tool.
+    if (isBackgroundJobTool(name)) return enabledTools.run_command !== false;
     return enabledTools[name] !== false;
   }).map((t) => {
     if (t.function.name === "agent") return attachAgentCapacity(t, agentCapacity);

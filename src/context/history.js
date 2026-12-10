@@ -304,10 +304,8 @@ function shiftBoundary(index, removed, markerAtOld, markerAtNew) {
 }
 
 /**
- * The slice of the transcript the webview renders. Tool rounds, tool results
- * and empty carrier messages are dropped — the UI keeps its user/assistant
- * transcript — but removal markers survive as notice lines, so a trimmed
- * conversation still tells the user its older tool activity is gone.
+ * The slice of the transcript the webview renders: user/assistant text,
+ * background command cards, and notices. Ordinary tool results stay on the host.
  * @param {ConversationMessage[]} messages
  * @returns {Array<Record<string, any>>}
  */
@@ -323,6 +321,11 @@ function toDisplayTranscript(messages) {
     if (message.role === "assistant" && hasTextContent(message)) {
       out.push({ role: "assistant", content: message.content });
       continue;
+    }
+    if (message.role === "background_job_cards") {
+      for (const card of message.backgroundJobCards || []) {
+        if (card?.job?.id) out.push({ role: "background_job", ...card });
+      }
     }
     if (message.notice) {
       out.push({ role: "system", notice: true, content: message.content });

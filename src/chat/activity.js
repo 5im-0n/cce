@@ -13,6 +13,7 @@ const { targets, findConflicts, describeConflict } = require("./conflict");
  * @typedef {Object} ActivityRegistry
  * @property {(chatId: string, chatTitle: string, toolName: string, args: Record<string, any>) => void} start
  * @property {(chatId: string) => void} end
+ * @property {(chatId: string, chatTitle: string) => () => void} trackBackground
  * @property {(chatId: string, toolName: string, args: Record<string, any>) => Array<string>} warningsFor
  */
 
@@ -22,8 +23,16 @@ const { targets, findConflicts, describeConflict } = require("./conflict");
 function createActivityRegistry() {
   /** @type {Map<string, import("./conflict").ChatActivity>} */
   const inFlight = new Map();
+  /** @type {Set<import("./conflict").ChatActivity>} */
+  const background = new Set();
 
   return {
+    trackBackground(chatId, chatTitle) {
+      const entry = { chatId, chatTitle, toolName: "run_command", targets: targets("run_command") };
+      background.add(entry);
+      return () => { background.delete(entry); };
+    },
+
     /**
      * @param {string} chatId
      * @param {string} chatTitle
@@ -53,8 +62,12 @@ function createActivityRegistry() {
      * @returns {Array<string>} One warning line per conflicting chat.
      */
     warningsFor(chatId, toolName, args) {
-      const conflicts = findConflicts(Array.from(inFlight.values()), chatId, toolName, args);
-      return conflicts.map(describeConflict);
+      const conflicts = findConflicts([...inFlight.values(), ...background], chatId, toolName, args);
+      const byChat = new Map();
+      for (const conflict of conflicts) {
+        if (!byChat.has(conflict.chatId)) byChat.set(conflict.chatId, describeConflict(conflict));
+      }
+      return Array.from(byChat.values());
     },
   };
 }

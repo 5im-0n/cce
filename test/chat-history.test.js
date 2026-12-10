@@ -50,7 +50,8 @@ async function settle(rounds = 12) {
  * @param {Object} options
  * @param {(messages: Array<any>, call: number) => any} options.chat
  * @param {string} [options.toolResult]
- * @param {(name: string, args: any, signal?: AbortSignal) => Promise<string>} [options.executeToolCall]
+ * @param {typeof import("../src/tools/executor").executeToolCall} [options.executeToolCall]
+ * @param {typeof import("../src/tools/background-jobs").createBackgroundJobs} [options.createBackgroundJobs]
  * @param {"allow" | "deny"} [options.decision]
  * @param {number} [options.threshold] - compaction threshold (also the retention budget)
  */
@@ -93,7 +94,8 @@ function setup(options) {
     [file("src/tools/executor.js")]: {
       executeToolCall: options.executeToolCall || (async () => options.toolResult || "tool output"),
     },
-    [file("src/tools/shellInfo.js")]: { describeShellBrief: () => "" },
+    [file("src/tools/background-jobs.js")]: options.createBackgroundJobs && { createBackgroundJobs: options.createBackgroundJobs },
+    [file("src/tools/shellInfo.js")]:  { describeShellBrief: () => "" },
     [file("src/mcp/client.js")]: { fetchMcpTools: async () => [], callMcpTool: async () => "" },
     [file("src/context/compact.js")]: { planCompaction: () => ({ shouldCompact: false }) },
     [file("src/chat/approvals.js")]: {
@@ -412,4 +414,173 @@ test("a restored history shows a trimmed-rounds marker as a notice line", async 
     "only notice markers may be system messages in the UI history"
   );
   assert.equal(history.filter((m) => m.role === "user").length, 6, "the user's own turns all remain");
+});
+
+/** Exercise the real turn loop with deterministic job completion timing. */
+function backgroundFixture(chat, decision = "allow") {
+  const requests = [];
+  const jobs = new Map();
+  /** @type {Parameters<typeof import('../src/tools/background-jobs').createBackgroundJobs>[0]} */
+  let callbacks;
+  let nextId = 0;
+  const state = setup({
+    decision: /** @type {"allow"|"deny"} */ (decision),
+    chat: (messages, n) => {
+      requests.push(structuredClone(messages));
+      return chat(n);
+    },
+    createBackgroundJobs: (options) => {
+      callbacks = options;
+      return {
+        list: () => Array.from(jobs.values()),
+        async reset() { jobs.clear(); callbacks?.onChange?.([]); },
+        stop: () => false,
+        start: ({ command, timeoutSeconds }) => {
+          const job = {
+            id: `job-${++nextId}`, command, status: /** @type {const} */ ("running"),
+            exitCode: null, elapsedSeconds: 0, timeoutSeconds,
+            stdoutTail: "", stderrTail: "", stdoutTruncated: false, stderrTruncated: false,
+          };
+          jobs.set(job.id, job);
+          return { job };
+        },
+      };
+    },
+    executeToolCall: async (name, args, _signal, _progress, options) => {
+      if (name !== "run_command") return "read result";
+      const started = options.backgroundJobs.start({ command: args.command, timeoutSeconds: 120, cwd: "" });
+      if ("error" in started) return started.error;
+      callbacks?.onChange?.(options.backgroundJobs.list());
+      options.onBackgroundStarted?.(started.job);
+      return JSON.stringify(started.job);
+    },
+  });
+  return {
+    ...state, requests,
+    send: () => state.controller.handleMessage({ type: "sendMessage", messageId: "main", text: "Run the tests" }),
+    finish(id = "job-1") {
+      const running = jobs.get(id);
+      if (!running) return;
+      const job = { ...running, status: "exited", exitCode: 1, elapsedSeconds: 2, stdoutTail: "test output", stderrTail: "test failed",
+        logPath: "/tmp/output.log", logIncomplete: false };
+      jobs.set(id, job);
+      callbacks?.onChange?.(Array.from(jobs.values()));
+      callbacks?.onComplete?.(job);
+    },
+  };
+}
+
+function launch(id = "start") {
+  return { text: "", toolCalls: [{ id, type: "function", function: { name: "run_command", arguments: '{"command":"npm test","background":true}' } }] };
+}
+
+function completionMessages(messages) {
+  return messages.filter((m) => m.role === "user" && m.content.startsWith("CCE background command completion"));
+}
+
+test("an idle chat wakes on completion without rewriting the launch result or inventing a user turn", async () => {
+  const f = backgroundFixture((n) => n === 0 ? launch() : { text: n === 1 ? "Started" : "Tests failed" });
+  f.send();
+  await settle();
+  assert.equal(f.requests.length, 2);
+  assert.equal(f.controller.isBusy(), false);
+  f.finish();
+  await settle();
+  assert.equal(f.requests.length, 3);
+  const [notice] = completionMessages(f.requests[2]);
+  const result = JSON.parse(notice.content.split("\n")[1]);
+  assert.equal(result.job_id, "job-1");
+  assert.equal(result.exit_code, 1);
+  assert.equal(result.stdout_tail, "test output");
+  assert.equal(result.stderr_tail, "test failed");
+  assert.equal(result.output_log_path, "/tmp/output.log");
+  assert.equal(result.output_log_incomplete, false);
+  assert.deepEqual(f.requests[2].filter((m) => m.role === "tool"), f.requests[1].filter((m) => m.role === "tool"));
+  assert.equal(f.posted.filter((m) => m.type === "backgroundTurnStarted").length, 1);
+  f.controller.handleMessage({ type: "requestState" });
+  assert.equal(f.posted.filter((m) => m.type === "historyRestored").at(-1).messages.filter((m) => m.role === "user").length, 1);
+  assert.ok(f.sessions[0].messages.some((m) => m.role === "background_completion"));
+  const history = f.posted.filter((m) => m.type === "historyRestored").at(-1).messages;
+  const [card] = history.filter((m) => m.role === "background_job");
+  assert.equal(card.job.id, "job-1");
+  assert.equal(card.job.status, "exited");
+  assert.equal(card.job.stderrTail, "test failed");
+  assert.equal(f.posted.find((m) => m.type === "toolCall").backgroundJobId, card.job.id);
+  assert.ok(!f.requests[2].some((m) => m.role === "background_job_cards"));
+  assert.equal(f.sessions[0].messages.find((m) => m.role === "background_job_cards").backgroundJobCards[0].job.exitCode, 1);
+});
+
+test("a completion while busy joins the next tool round after every tool result", async () => {
+  let release;
+  const busy = new Promise((resolve) => { release = resolve; });
+  const f = backgroundFixture((n) => n === 0 ? launch() : n === 1 ? busy : { text: "Done" });
+  f.send();
+  await settle();
+  f.finish();
+  await settle();
+  assert.equal(f.requests.length, 2);
+  release(toolCall("read", "read_file"));
+  await settle();
+  assert.equal(f.requests.length, 3);
+  assert.deepEqual(f.requests[2].slice(-3).map((m) => m.role), ["assistant", "tool", "user"]);
+  assert.equal(completionMessages(f.requests[2]).length, 1);
+  assert.ok(!f.posted.some((m) => m.type === "backgroundTurnStarted"));
+});
+
+test("completion during the final response waits, then wakes in one batched follow-up", async () => {
+  let release;
+  const busy = new Promise((resolve) => { release = resolve; });
+  const f = backgroundFixture((n) => n === 0 ? launch() : n === 1 ? launch("second") : n === 2 ? busy : { text: "Done" });
+  f.send();
+  await settle();
+  f.finish();
+  f.finish("job-2");
+  await settle();
+  assert.equal(f.requests.length, 3);
+  release({ text: "Started both" });
+  await settle();
+  assert.equal(f.requests.length, 4);
+  assert.equal(completionMessages(f.requests[3]).length, 2);
+  assert.equal(f.posted.filter((m) => m.type === "backgroundTurnStarted").length, 1);
+});
+
+test("chat Stop suppresses a wake but the job can finish and its result reaches the next user turn", async () => {
+  const f = backgroundFixture((n) => n === 0 ? launch() : { text: "Answer" });
+  f.send();
+  await settle();
+  f.controller.handleMessage({ type: "cancelMessage" });
+  f.finish();
+  await settle();
+  assert.equal(f.requests.length, 2);
+  assert.equal(f.posted.filter((m) => m.type === "backgroundJobsChanged").at(-1).jobs[0].status, "exited");
+  assert.equal(f.sessions[0].messages.find((m) => m.role === "background_job_cards").backgroundJobCards[0].job.status, "exited");
+  f.controller.handleMessage({ type: "sendMessage", messageId: "next", text: "How did it go?" });
+  await settle();
+  assert.equal(completionMessages(f.requests[2]).length, 1);
+  assert.ok(!f.posted.some((m) => m.type === "backgroundTurnStarted"));
+});
+
+test("reset on session change or disposal discards a queued wake and removes jobs", async () => {
+  for (const action of ["newSession", "dispose"]) {
+    const f = backgroundFixture((n) => n === 0 ? launch() : { text: "Started" });
+    f.send();
+    await settle();
+    f.finish(); // queues a wake, but it cannot run against a different session
+    if (action === "dispose") f.controller.dispose();
+    else f.controller.handleMessage({ type: action });
+    await settle();
+    assert.equal(f.requests.length, 2);
+    assert.deepEqual(f.posted.filter((m) => m.type === "backgroundJobsChanged").at(-1).jobs, []);
+  }
+});
+
+test("a denied background command creates neither a job nor a completion follow-up", async () => {
+  const f = backgroundFixture((n) => n === 0 ? launch() : { text: "Denied" }, "deny");
+  f.send();
+  await settle();
+  f.finish();
+  await settle();
+  assert.equal(f.requests.length, 2);
+  assert.match(f.requests[1].find((m) => m.role === "tool").content, /denied approval/);
+  assert.ok(!f.posted.some((m) => m.type === "backgroundTurnStarted"));
 });

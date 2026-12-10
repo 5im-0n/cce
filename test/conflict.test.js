@@ -83,6 +83,22 @@ test("finishing a tool clears its conflict", () => {
   assert.deepEqual(registry.warningsFor("chat-b", "write_file", { path: "src/login.js" }), []);
 });
 
+test("background jobs keep a cross-chat warning after the launch tool returns", () => {
+  const registry = createActivityRegistry();
+  const first = registry.trackBackground("chat-a", "Build");
+  const second = registry.trackBackground("chat-a", "Build");
+  registry.start("chat-a", "Build", "edit_file", { path: "src/other.js" });
+  const args = { path: "src/login.js" };
+  assert.match(registry.warningsFor("chat-b", "write_file", args)[0], /running a command/);
+  registry.end("chat-a");
+  assert.equal(registry.warningsFor("chat-b", "write_file", args).length, 1);
+  assert.deepEqual(registry.warningsFor("chat-a", "write_file", args), []);
+  first();
+  assert.equal(registry.warningsFor("chat-b", "write_file", args).length, 1);
+  second();
+  assert.deepEqual(registry.warningsFor("chat-b", "write_file", args), []);
+});
+
 test("read tools never register activity", () => {
   const registry = createActivityRegistry();
   registry.start("chat-a", "Login", "read_file", { path: "src/login.js" });
