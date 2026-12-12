@@ -788,6 +788,26 @@ test("a cancelled parent leaves no agent tab behind", async () => {
   assert.deepEqual(manager.getAgentCapacity(), { maximum: 2, available: 2 }, "no slot is leaked");
 });
 
+test("auto-close keeps an agent tab and its slot until the managed run reports its answer", async () => {
+  const finalAnswer = deferredJob();
+  const { manager, controllers } = setup({
+    autoCloseAgents: true,
+    agentTaskRunner: () => finalAnswer.promise,
+  });
+  const view = mountSidebar(manager);
+  const run = manager.runVisibleAgents(agentRunOptions());
+
+  assert.deepEqual(tabIds(view), ["sidebar", "tab-1"]);
+  assert.equal(controllers.get("tab-1").state.disposed, false);
+  assert.equal(manager.getAgentCapacity().available, manager.getAgentCapacity().maximum - 1);
+
+  finalAnswer.resolve("The tests exited with code 1.");
+  assert.match(await run, /Agent 1 result:\nThe tests exited with code 1\./);
+  assert.deepEqual(tabIds(view), ["sidebar"]);
+  assert.equal(controllers.get("tab-1").state.disposed, true);
+  assert.equal(manager.getAgentCapacity().available, manager.getAgentCapacity().maximum);
+});
+
 test("auto-close removes only successful agents and leaves error and budget transcripts", async () => {
   const { manager, controllers, panels } = setup({
     autoCloseAgents: true,
@@ -1077,6 +1097,48 @@ test("shutdown saves every open chat before disposing it", async () => {
     assert.equal(controller.state.disposed, true, controller.state.id + " was disposed");
   }
 });
+
+for (const reentrant of [false, true]) {
+  test(`shutdown waits for a pending tab close ${reentrant ? "from inside its abort callback" : "after the tab is gone"}`, async () => {
+    const { manager, controllers, panels } = setup();
+    await manager.openChatTab();
+    const controller = controllers.get("tab-1");
+    const save = deferredJob();
+    const cleanup = deferredJob();
+    const saveSession = controller.saveSession;
+    const abortAll = controller.abortAll;
+    /** @type {Promise<void> | undefined} */
+    let shutdown;
+    controller.saveSession = async () => {
+      await saveSession();
+      await save.promise;
+    };
+    controller.abortAll = () => {
+      abortAll();
+      if (reentrant) shutdown = manager.shutdown();
+      return cleanup.promise;
+    };
+
+    panels[0].dispose();
+    assert.equal(controller.state.abortCalls, 1, "the panel close starts synchronously");
+    if (!reentrant) shutdown = manager.shutdown();
+    assert.ok(shutdown);
+    let finished = false;
+    const done = shutdown.then(() => { finished = true; });
+
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(finished, false, "shutdown waits for the close save");
+    save.resolve();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(controller.state.disposed, true);
+    assert.equal(finished, false, "shutdown still waits for cleanup after disposal");
+
+    cleanup.resolve();
+    await done;
+    assert.equal(controller.state.abortCalls, 1, "shutdown does not close the same controller twice");
+    assert.equal(controller.state.saved, 1);
+  });
+}
 
 // ── restored tabs (window reload) ──
 

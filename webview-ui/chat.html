@@ -1856,7 +1856,7 @@
         closeStream();
         hideThinking();
         cancelPendingApprovalCards();
-        setBusy(false);
+        if (!m.keepBusy) setBusy(false);
         // The row above the text makes the message taller; stay pinned to the
         // bottom so the last lines do not slide out of view (no effect if the
         // user has scrolled up).

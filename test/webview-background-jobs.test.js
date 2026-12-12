@@ -187,6 +187,21 @@ test("stopping a job is separate from cancelling an assistant-only follow-up", (
   assert.equal(stop.hidden, false);
 });
 
+test("an interim agent reply leaves Stop available while it waits for a job", () => {
+  const pane = setup()();
+  pane.receive({ type: "busyChanged", busy: true });
+  pane.receive({ type: "partialResponse", messageId: "agent-progress", text: "Tests started." });
+  pane.receive({ type: "responseComplete", messageId: "agent-progress", keepBusy: true });
+  pane.receive({ type: "toolStatus", text: "Waiting for background commands…" });
+  assert.equal(pane.composer.title, "Stop");
+  assert.match(pane.messages.querySelector(".thinking").innerHTML, /Waiting for background commands/);
+  pane.composer.click();
+  assert.deepEqual(pane.sent, [{ type: "cancelMessage" }]);
+  pane.receive({ type: "responseComplete", messageId: "agent-progress" });
+  pane.receive({ type: "busyChanged", busy: false });
+  assert.equal(pane.composer.title, "Send");
+});
+
 function pressEnter(pane) {
   pane.input.dispatch("keydown", { key: "Enter", preventDefault() {} });
 }

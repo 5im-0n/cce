@@ -167,6 +167,9 @@ function createChatController(options) {
   /** @type {BackgroundJobCard[]} Cards from the open tool round, not yet in the transcript. */
   let pendingJobCards = [];
   let jobCardsDirty = false;
+  /** @type {(() => void) | undefined} Only set while a managed turn is waiting for its jobs. */
+  let checkAgentJobs;
+  const agentWaitText = "Waiting for background commands…";
   const backgroundJobs = createBackgroundJobs({
     onChange(jobs) {
       for (const job of jobs) {
@@ -184,6 +187,7 @@ function createChatController(options) {
       const quiet = quietJobIds.delete(job.id);
       if (!card) return; // this session or the turn that owned the job was discarded
       card.job = job;
+      checkAgentJobs?.();
       if (abortController) {
         jobCardsDirty = true;
         if (currentSession) {
@@ -233,27 +237,60 @@ function createChatController(options) {
       const cards = group === conversation.length ? pendingJobCards : conversation[group].backgroundJobCards || [];
       for (let i = cards.length - 1; i >= 0; i--) {
         const job = cards[i].job;
-        if (job.status === "running" || job.status === "stopping" || (only && !only.has(job.id))) continue;
-        const details = {
-          job_id: job.id,
-          status: job.status,
-          exit_code: job.exitCode,
-          elapsed_seconds: Number(job.elapsedSeconds.toFixed(3)),
-          timeout_seconds: job.timeoutSeconds,
-          output_log_path: job.logPath,
-          output_log_incomplete: !!job.logIncomplete || job.status === "interrupted",
-          output_log_note: job.logPath
-            ? `${job.logIncomplete || job.status === "interrupted" ? "Partial stdout and stderr" : "Full stdout and stderr"} saved to the temporary log (24 hours after completion).`
-            : "Output log unavailable.",
-        };
-        const content = "CCE background command completion (not a user request):\n" + JSON.stringify(details);
-        const cost = estimateTextTokens(content);
+        if (jobIsActive(job) || (only && !only.has(job.id))) continue;
+        const message = completionMessage(job);
+        const cost = estimateMessageTokens(message);
         if (cost > remaining) continue;
         remaining -= cost;
-        notices.push({ id: job.id, message: { role: "user", content } });
+        notices.push({ id: job.id, message });
       }
     }
     return notices.reverse();
+  }
+
+  /** @param {BackgroundJobCard['job']} job */
+  function jobIsActive(job) {
+    return job.status === "running" || job.status === "stopping";
+  }
+
+  /** @param {BackgroundJobCard['job']} job @returns {import("../providers/openai").ChatMessage} */
+  function completionMessage(job) {
+    const details = {
+      job_id: job.id,
+      status: job.status,
+      exit_code: job.exitCode,
+      elapsed_seconds: Number(job.elapsedSeconds.toFixed(3)),
+      timeout_seconds: job.timeoutSeconds,
+      output_log_path: job.logPath,
+      output_log_incomplete: !!job.logIncomplete || job.status === "interrupted",
+      output_log_note: job.logPath
+        ? `${job.logIncomplete || job.status === "interrupted" ? "Partial stdout and stderr" : "Full stdout and stderr"} saved to the temporary log (24 hours after completion).`
+        : "Output log unavailable.",
+    };
+    return { role: "user", content: "CCE background command completion (not a user request):\n" + JSON.stringify(details) };
+  }
+
+  /**
+   * Wait at a response boundary, keeping the active request and its Stop signal.
+   * @param {Map<string, BackgroundJobCard>} jobs
+   * @param {AbortSignal | undefined} signal
+   */
+  async function waitForAgentJobs(jobs, signal) {
+    const active = () => [...jobs.values()].some(({ job }) => jobIsActive(job));
+    if (!active()) return;
+    signal?.throwIfAborted();
+    await new Promise((resolve, reject) => {
+      const clear = () => {
+        checkAgentJobs = undefined;
+        signal?.removeEventListener("abort", cancel);
+      };
+      const cancel = () => { clear(); reject(signal?.reason); };
+      checkAgentJobs = () => {
+        if (!active()) { clear(); resolve(undefined); }
+      };
+      signal?.addEventListener("abort", cancel, { once: true });
+      post({ type: "toolStatus", text: agentWaitText });
+    });
   }
 
   /** @param {ConversationMessage[]} kept */
@@ -358,7 +395,12 @@ function createChatController(options) {
     post({ type: "backgroundJobsChanged", jobs: visibleBackgroundJobs.list() });
     // A recreated webview (tab moved, sidebar re-resolved) must not offer Send
     // while this chat is still working.
+    replayBusy();
+  }
+
+  function replayBusy() {
     postBusy(abortController !== null);
+    if (checkAgentJobs) post({ type: "toolStatus", text: agentWaitText });
   }
 
   /**
@@ -1085,7 +1127,10 @@ function createChatController(options) {
       const messages = convertToChatMessages(systemPrompt);
       log.appendLine("Chat " + chatId + ": sending " + tools.length + " total tools to model");
 
-      await chatLoop(messageId, messages, modelConfig, apiKey, provider, tools, effort, budget, turnId);
+      // Hold cards by reference for the whole managed run, independently of
+      // transcript retention or eviction from the recent-job registry.
+      const agentJobs = agentRun && messageId === "agent-progress" ? new Map() : undefined;
+      await chatLoop(messageId, messages, modelConfig, apiKey, provider, tools, effort, budget, turnId, agentJobs);
       signal.throwIfAborted();
       if (turnStopReason === "budget") {
         // A graceful guard stop is not a failure: the chat has a partial answer
@@ -1235,13 +1280,24 @@ function createChatController(options) {
    * @param {string} reasoningEffort - Effective effort at the start of the turn.
    * @param {number} budget - per-request token budget from the loop guard
    * @param {string} [turnId] - absent on tool-free automatic completion turns
+   * @param {Map<string, BackgroundJobCard>} [agentJobs] - undelivered jobs in a managed agent run
    * @returns {Promise<void>}
    */
-  async function chatLoop(messageId, messages, modelConfig, apiKey, provider, tools, reasoningEffort, budget, turnId) {
+  async function chatLoop(messageId, messages, modelConfig, apiKey, provider, tools, reasoningEffort, budget, turnId, agentJobs) {
     const signal = abortController ? abortController.signal : undefined;
     const transcript = conversation;
     // Cancellation must unwind to an aborted TurnOutcome, never a normal return.
     signal?.throwIfAborted();
+
+    const agentCompletions = [];
+    for (const [id, { job }] of agentJobs || []) {
+      if (!jobIsActive(job)) {
+        agentCompletions.push(id);
+        messages.push(completionMessage(job));
+      }
+    }
+    // Managed completions are required inputs, not optional notices. Count
+    // them in the normal budget guard, or report a budget stop to the parent.
     // Loop guard: before EVERY model call (first send and each re-send),
     // estimate the request and prune old tool rounds to fit the budget. If
     // even that cannot fit, stop gracefully — a doomed request is never sent.
@@ -1281,7 +1337,7 @@ function createChatController(options) {
     // Optional reports use only the space left after guarding the real request.
     // They never cause tool-round pruning or enter persisted model history.
     const hasReports = pendingJobCards.length > 0 || conversation.some((message) => message.backgroundJobCards?.length);
-    const notices = turnId && hasReports ? completionNotices(budget > 0 ? budget - estimateMessages(messages) : Infinity) : [];
+    const notices = turnId && !agentJobs && hasReports ? completionNotices(budget > 0 ? budget - estimateMessages(messages) : Infinity) : [];
     const requestMessages = notices.length ? messages.slice() : messages;
     if (notices.length) {
       // Add reports only at request boundaries, never between a call and its result.
@@ -1313,8 +1369,12 @@ function createChatController(options) {
     );
 
     signal?.throwIfAborted();
-    // An active user turn that received a report already handled its wake.
+    // An active turn that received a report already handled its wake.
     for (const { id } of notices) backgroundWakes.delete(id);
+    for (const id of agentCompletions) {
+      agentJobs?.delete(id);
+      backgroundWakes.delete(id);
+    }
     if (turnId && result.toolCalls && result.toolCalls.length > 0) {
       // The round is recorded in BOTH arrays: `messages` is this turn's
       // request (re-sent on the next round), `conversation` is the transcript
@@ -1435,6 +1495,7 @@ function createChatController(options) {
                     const args = JSON.stringify(toolArgs, null, 2);
                     const card = { job, args, turnId };
                     liveJobCards.set(job.id, card);
+                    agentJobs?.set(job.id, card);
                     pendingJobCards.push(card);
                     jobCardsDirty = true;
                   },
@@ -1494,17 +1555,19 @@ function createChatController(options) {
         recordToolResult(conversation, tc.id, content);
       }
       flushJobCards();
-      await chatLoop(messageId, messages, modelConfig, apiKey, provider, tools, reasoningEffort, budget, turnId);
+      await chatLoop(messageId, messages, modelConfig, apiKey, provider, tools, reasoningEffort, budget, turnId, agentJobs);
       return;
     }
 
-    // Informational replies are UI history, not new instructions or context
-    // for a later turn that can use tools.
-    if (turnId || result.text) {
-      conversation.push({ role: turnId ? "assistant" : "background_followup", content: result.text });
+    const waitingForAgentJobs = !!agentJobs?.size;
+    // Automatic notices and interim agent replies are visible in history, but
+    // aren't final answers from the agent or new instructions for later turns.
+    if ((turnId && !waitingForAgentJobs) || result.text) {
+      conversation.push({ role: turnId && !waitingForAgentJobs ? "assistant" : "background_followup", content: result.text });
       await saveSession();
     }
     if (transcript !== conversation) return;
+    signal?.throwIfAborted();
 
     log.appendLine("Response: text=" + (result.text ? result.text.length + " chars" : "empty") + ", thinking=" + (result.thinking ? result.thinking.length + " chars" : "none"));
 
@@ -1518,6 +1581,16 @@ function createChatController(options) {
     // the turn's outcome can report what was actually produced.
     if (result.text) turnStreamText = result.text;
     else if (result.thinking) turnStreamText = result.thinking;
+
+    if (waitingForAgentJobs) {
+      if (result.text) messages.push({ role: "assistant", content: result.text });
+      post({ type: "responseComplete", messageId, keepBusy: true });
+      await waitForAgentJobs(agentJobs, signal);
+      signal?.throwIfAborted();
+      post({ type: "toolStatus", text: "Thinking" });
+      await chatLoop(messageId, messages, modelConfig, apiKey, provider, tools, reasoningEffort, budget, turnId, agentJobs);
+      return;
+    }
 
     post({ type: "responseComplete", messageId });
   }
@@ -1712,7 +1785,7 @@ function createChatController(options) {
         approvals.replayPending();
         if (hooks.getAgentCapacity) post({ type: "agentCapacityChanged", capacity: hooks.getAgentCapacity() });
         post({ type: "backgroundJobsChanged", jobs: visibleBackgroundJobs.list() });
-        postBusy(abortController !== null);
+        replayBusy();
         break;
       case "sendMessage":
         void handleSendMessage(msg.messageId, msg.text, msg.images, msg.editingId, undefined, false, true);

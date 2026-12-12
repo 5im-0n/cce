@@ -375,8 +375,8 @@ const openaiProvider = {
         description: t.function.description,
         parameters: t.function.parameters,
         // Responses can normalize optional arguments into required ones when strict is omitted.
-        // Preserve schemas supplied by MCP servers, including non-nullable optional fields.
-        ...(t.function.name.startsWith("mcp__") ? { strict: false } : {}),
+        // Preserve schemas, including non-nullable optional fields.
+        ...{ strict: false },
       }));
     }
 

@@ -46,6 +46,8 @@ const SIDEBAR_CHAT_ID = "sidebar";
 function createChatManager(context) {
   /** @type {Map<string, OpenChat>} */
   const chats = new Map();
+  /** @type {Set<Promise<void>>} */
+  const pendingCloses = new Set();
   const ownership = createOwnership();
   const activity = createActivityRegistry();
   // Reservations belong to jobs, not tabs: a closed chat may still have work
@@ -636,9 +638,30 @@ function createChatManager(context) {
    * @param {boolean} [save]
    * @returns {Promise<void>}
    */
-  async function closeChat(chatId, reason = "the user closed its tab", save = true) {
+  function closeChat(chatId, reason = "the user closed its tab", save = true) {
     const chat = chats.get(chatId);
-    if (!chat) return;
+    if (!chat) return Promise.resolve();
+
+    // Register the promise before detach or cancellation can re-enter shutdown.
+    // Start teardown synchronously so the tab stops accepting work immediately.
+    /** @type {(completion: Promise<void>) => void} */
+    let finish = () => {};
+    /** @type {Promise<void>} */
+    const completion = new Promise((resolve) => { finish = resolve; });
+    const closing = completion.finally(() => { pendingCloses.delete(closing); });
+    pendingCloses.add(closing);
+    finish(closeSubtree(chatId, chat, reason, save));
+    return closing;
+  }
+
+  /**
+   * @param {string} chatId
+   * @param {OpenChat} chat
+   * @param {string} reason
+   * @param {boolean} save
+   * @returns {Promise<void>}
+   */
+  async function closeSubtree(chatId, chat, reason, save) {
     const subtree = new Map([[chatId, chat]]);
     // Parents are inserted before their children, even for a retained agent
     // that spawns a new run after its own task has settled.
@@ -696,14 +719,14 @@ function createChatManager(context) {
       unregisterSessionsListener();
       unregisterSessionsListener = null;
     }
-    const closures = [];
     for (const [chatId, chat] of chats) {
-      if (chat.rootChatId === chatId) closures.push(closeChat(chatId, "the extension shut down", save));
+      if (chat.rootChatId === chatId) void closeChat(chatId, "the extension shut down", save);
     }
-    return Promise.all(closures);
+    // Includes closes whose chats were already removed, including during re-entry.
+    return Promise.all(pendingCloses);
   }
 
-  /** Save every open chat before disposing its controller on deactivate. */
+  /** Save open chats and wait for all pending closes on deactivate. */
   async function shutdown() {
     await closeAllChats(true);
   }

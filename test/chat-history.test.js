@@ -493,6 +493,79 @@ function completionMessages(messages) {
   return messages.filter((m) => m.role === "user" && m.content.startsWith("CCE background command completion"));
 }
 
+test("a managed agent stays busy until its background jobs finish and reports the result to its caller", async () => {
+  const f = backgroundFixture((n) => [
+    launch("first"),
+    launch("second"),
+    { text: "The tests have started." },
+    { text: "Both test commands exited with code 1." },
+  ][n]);
+  let done = false;
+  const run = f.controller.runAgentTask({ task: "Run the tests and report their result" }).then((outcome) => {
+    done = true;
+    return outcome;
+  });
+  await settle();
+  assert.equal(done, false);
+  assert.equal(f.controller.isBusy(), true);
+  assert.equal(f.requests.length, 3);
+  assert.ok(f.posted.some((m) => m.type === "responseComplete" && m.keepBusy));
+  assert.equal(f.posted.filter((m) => m.type === "busyChanged").at(-1)?.busy, true);
+
+  f.finish("job-1");
+  await settle();
+  assert.equal(done, false, "one completion must not end the managed wait");
+  assert.equal(f.requests.length, 3);
+  f.finish("job-2");
+  const outcome = await run;
+  assert.equal(outcome.ok, true);
+  assert.equal(outcome.text, "Both test commands exited with code 1.");
+  assert.equal(f.controller.getLastAssistantResponse(), outcome.text);
+  assert.equal(f.controller.isBusy(), false);
+  assert.equal(f.requests.length, 4);
+  const finalRequest = f.requests[3];
+  assert.ok(finalRequest.some((m) => m.content === "Run the tests and report their result"));
+  const reports = completionMessages(finalRequest).map((m) => JSON.parse(m.content.split("\n")[1]));
+  assert.deepEqual(reports.map((r) => [r.job_id, r.exit_code, r.output_log_path]), [
+    ["job-1", 1, "/tmp/output.log"], ["job-2", 1, "/tmp/output.log"],
+  ]);
+  assert.ok(!JSON.stringify(reports).includes("test failed"), "command output must stay out of completion metadata");
+  assert.ok(!f.posted.some((m) => m.type === "backgroundTurnStarted"), "the result belongs to the original managed turn");
+});
+
+test("an agent completion delivered during a tool round does not start an extra model request", async () => {
+  let f;
+  f = backgroundFixture((n) => {
+    if (n === 0) return launch();
+    return { text: "Tests failed." };
+  });
+  const run = f.controller.runAgentTask({ task: "Run the tests" });
+  // Finish the job as soon as the launch card is shown, before the next provider request.
+  f.controller.attach((m) => {
+    if (m.type === "toolCall" && m.backgroundJobId) f.finish(m.backgroundJobId);
+  });
+  assert.equal((await run).text, "Tests failed.");
+  assert.equal(f.requests.length, 2);
+  assert.equal(completionMessages(f.requests[1]).length, 1);
+});
+
+test("cancelling a managed agent releases its background wait without a later automatic turn", async () => {
+  const f = backgroundFixture((n) => n === 0 ? launch() : { text: "Tests started." });
+  const abort = new AbortController();
+  const run = f.controller.runAgentTask({ task: "Run the tests", signal: abort.signal });
+  await settle();
+  assert.equal(f.controller.isBusy(), true);
+  abort.abort();
+  const outcome = await run;
+  assert.equal(outcome.aborted, true);
+  assert.equal(outcome.text, "Tests started.");
+  assert.equal(f.controller.isBusy(), false);
+  f.finish();
+  await settle();
+  assert.equal(f.requests.length, 2);
+  assert.ok(!f.posted.some((m) => m.type === "backgroundTurnStarted"));
+});
+
 test("an idle chat wakes on completion without rewriting the launch result or inventing a user turn", async () => {
   const f = backgroundFixture((n) => n === 0 ? launch() : { text: n === 1 ? "Started" : "Tests failed" });
   f.send();
