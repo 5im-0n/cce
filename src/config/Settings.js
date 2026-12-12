@@ -30,7 +30,7 @@ const API_KEY_PREFIX = "cce.apiKey.";
 const COMPACTION_KEY = "cce.compaction";
 const MAX_SIMULTANEOUS_AGENTS_KEY = "cce.maxSimultaneousAgents";
 const AUTO_CLOSE_AGENTS_KEY = "cce.autoCloseAgents";
-const DEFAULT_MAX_SIMULTANEOUS_AGENTS = 3;
+const DEFAULT_MAX_SIMULTANEOUS_AGENTS = 10;
 const MIN_SIMULTANEOUS_AGENTS = 1;
 const MAX_SIMULTANEOUS_AGENTS = 10;
 
@@ -197,7 +197,7 @@ async function setMaxSimultaneousAgents(value) {
  * @returns {boolean}
  */
 function getAutoCloseAgents() {
-  return _ctx.globalState.get(AUTO_CLOSE_AGENTS_KEY, false) === true;
+  return _ctx.globalState.get(AUTO_CLOSE_AGENTS_KEY) === true;
 }
 
 /**
@@ -396,6 +396,7 @@ async function deleteExpiredSessions() {
     .filter((session) => session && !(new Date(session.updatedAt).getTime() >= cutoff))
     .map((session) => session.id);
 
+  /** @type {vscode.Memento[]} */
   const mementos = [_ctx.globalState];
   if (_getMemento() === _ctx.workspaceState) mementos.push(_ctx.workspaceState);
   const deleted = await Promise.all(mementos.map((memento) => _deleteSessionSubtrees(memento, expiredIds)));
@@ -433,7 +434,7 @@ function getCompaction() {
   return {
     mode: cfg.mode === "auto" || cfg.mode === "ask" ? cfg.mode : "off",
     threshold: typeof cfg.threshold === "number" && cfg.threshold > 0 ? cfg.threshold : 300000,
-    keepTurns: typeof cfg.keepTurns === "number" && cfg.keepTurns > 0 ? cfg.keepTurns : 10,
+    keepTurns: typeof cfg.keepTurns === "number" && cfg.keepTurns > 0 ? cfg.keepTurns : 2,
   };
 }
 

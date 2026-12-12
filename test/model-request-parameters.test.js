@@ -42,13 +42,39 @@ function setup(t, initialModels = []) {
 const config = { name: "Router", provider: "openai", modelId: "test", endpoint: "https://openrouter.ai/api/v1" };
 const parameters = { provider: { quantizations: ["fp16", "bf16"] }, reasoning: { effort: "xHigh" } };
 
-test("maximum simultaneous agent setting defaults to three and clamps to one through ten", async (t) => {
+test("settings panel reports defaults for unset compaction turns and agent capacity without overriding saved values", async (t) => {
+  const { posted } = setup(t);
+  ModelConfigPanel._postData();
+  const defaults = posted.find(message => message.type === "dataLoaded");
+  assert.equal(defaults.compaction.keepTurns, 2);
+  assert.equal(defaults.maxSimultaneousAgents, 10);
+
+  await Settings.setCompaction({ keepTurns: 10 });
+  await Settings.setMaxSimultaneousAgents(3);
+  posted.length = 0;
+  ModelConfigPanel._postData();
+  const saved = posted.find(message => message.type === "dataLoaded");
+  assert.equal(saved.compaction.keepTurns, 10);
+  assert.equal(saved.maxSimultaneousAgents, 3);
+});
+
+test("maximum simultaneous agent setting clamps to one through ten", async (t) => {
   setup(t);
-  assert.equal(Settings.getMaxSimultaneousAgents(), 3);
   await Settings.setMaxSimultaneousAgents(0);
   assert.equal(Settings.getMaxSimultaneousAgents(), 1);
   await Settings.setMaxSimultaneousAgents(12);
   assert.equal(Settings.getMaxSimultaneousAgents(), 10);
+});
+
+test("auto-close is enabled only by a stored boolean true", async (t) => {
+  const { state } = setup(t);
+  assert.equal(Settings.getAutoCloseAgents(), false);
+  await Settings.setAutoCloseAgents(true);
+  assert.equal(Settings.getAutoCloseAgents(), true);
+  await Settings.setAutoCloseAgents(false);
+  assert.equal(Settings.getAutoCloseAgents(), false);
+  state.set("cce.autoCloseAgents", "true");
+  assert.equal(Settings.getAutoCloseAgents(), false);
 });
 
 test("adding a model persists parameters and acknowledges saving without exposing its key", async (t) => {

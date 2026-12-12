@@ -586,7 +586,7 @@
     </div>
     <div class="form-group">
       <label for="compactionKeepTurns">Recent turns kept verbatim for the model</label>
-      <input type="number" id="compactionKeepTurns" min="1" max="100" placeholder="10">
+      <input type="number" id="compactionKeepTurns" min="1" max="100" placeholder="2">
       <div class="api-key-hint">The most recent N user messages (and their replies) are never summarized.</div>
     </div>
 
@@ -609,7 +609,7 @@
     <div style="margin-top:24px; padding-top:20px; border-top:1px solid var(--vscode-sideBarSectionHeader-border);">
       <div class="form-group">
         <label for="maxSimultaneousAgents">Maximum simultaneous running agents</label>
-        <input type="number" id="maxSimultaneousAgents" min="1" max="10" step="1" value="3" style="width:90px;">
+        <input type="number" id="maxSimultaneousAgents" min="1" max="10" step="1" value="10" style="width:90px;">
         <div class="api-key-hint">Limits agents that are currently working. Completed agent tabs in the parent chat do not use a slot. The model is told how many more agents it can start.</div>
       </div>
       <div class="form-group agent-checkbox-row">
@@ -1103,7 +1103,7 @@
         config: {
           mode: compactionModeEl.value,
           threshold: parseInt(compactionThresholdEl.value, 10) || 300000,
-          keepTurns: parseInt(compactionKeepTurnsEl.value, 10) || 10
+          keepTurns: parseInt(compactionKeepTurnsEl.value, 10) || 2
         }
       });
     }
@@ -1117,7 +1117,7 @@
     var autoCloseAgentsEl = document.getElementById('autoCloseAgents');
     maxSimultaneousAgentsEl.addEventListener('change', function() {
       var value = parseInt(maxSimultaneousAgentsEl.value, 10);
-      if (!Number.isFinite(value)) value = 3;
+      if (!Number.isFinite(value)) value = 10;
       value = Math.max(1, Math.min(10, value));
       maxSimultaneousAgentsEl.value = value;
       vscode.postMessage({ type: 'setMaxSimultaneousAgents', value: value });
@@ -1667,7 +1667,7 @@
         useAgentsMdToggle.checked = msg.useAgentsMd !== false;
         agentsMdPathEl.value = msg.agentsMdPath || 'AGENTS.md';
         renderToolToggles(msg.toolSettings || {}, msg.toolApprovalModes || {});
-        maxSimultaneousAgentsEl.value = msg.maxSimultaneousAgents || 3;
+        maxSimultaneousAgentsEl.value = msg.maxSimultaneousAgents || 10;
         autoCloseAgentsEl.checked = msg.autoCloseAgents === true;
         renderMcpList(window._lastMcpServers);
         reconcileMcpDiagnostics(window._lastMcpServers);
@@ -1676,7 +1676,7 @@
         var comp = msg.compaction || {};
         compactionModeEl.value = comp.mode || 'off';
         compactionThresholdEl.value = comp.threshold || 300000;
-        compactionKeepTurnsEl.value = comp.keepTurns || 10;
+        compactionKeepTurnsEl.value = comp.keepTurns || 2;
       }
       if (msg.type === 'reasoningDefaultsSaved' && reasoningDefaultsPending) {
         reasoningDefaultsPending = false;
