@@ -1,21 +1,23 @@
 /**
  * Cross-chat conflict detection for the approval card.
  *
- * Several CCE chats can run at the same time in the same workspace. Nothing
- * here blocks anything: when a tool that modifies the workspace is about to
- * run, the chat asks this module whether another chat is currently touching
+ * Several CCE chats can run at the same time. Nothing here blocks anything:
+ * when a tool that can modify files is about to run, the chat asks this
+ * module whether another chat is currently touching
  * the same file (or running a shell command), and shows a warning in the
  * approval card so the user can decide. Serialization is deliberately not
  * implemented — the user juggles.
  *
  * Pure module (no `vscode`), so the rules are unit-testable.
  */
+const path = require("path");
+const { resolveToolPath } = require("../tools/paths");
 
 /**
  * @typedef {Object} ConflictTarget
- * @property {"file"|"workspace"} type - "file" for path-scoped tools, "workspace"
- *   for tools with unbounded effects (shell commands, sub-agents).
- * @property {string} [path] - Normalized workspace-relative path ("file" only).
+ * @property {"file"|"unbounded"} type - "file" for path-scoped tools, "unbounded"
+ *   for shell commands, sub-agents, and other tools with unknown effects.
+ * @property {string} [path] - Normalized absolute path ("file" only).
  */
 
 /**
@@ -31,54 +33,36 @@
  * @property {string} chatId
  * @property {string} chatTitle
  * @property {string} toolName
- * @property {string} target - Human-readable target ("src/a.js" or "the workspace")
+ * @property {string} target - Absolute file path, or empty for unbounded effects.
  */
 
 /**
- * Normalize a workspace-relative path for comparison: forward slashes, no
- * leading "./" or "/", no trailing slash. Case is folded because the workspace
- * may live on a case-insensitive file system.
- *
- * @param {unknown} filePath
- * @returns {string} Normalized path, or "" when unusable.
- */
-function normalizePath(filePath) {
-  if (typeof filePath !== "string") return "";
-  let p = filePath.trim().replace(/\\/g, "/").replace(/\/{2,}/g, "/");
-  p = p.replace(/^\.\//, "").replace(/^\/+/, "").replace(/\/+$/, "");
-  return p.toLowerCase();
-}
-
-/**
- * The workspace-relative targets a tool call touches.
- *
- * File tools resolve to their `path` argument. `run_command` and `agent` have
- * unbounded effects, so they report a workspace-wide target.
+ * The filesystem targets a tool call touches.
  *
  * @param {string} toolName
  * @param {Record<string, any>} [args]
+ * @param {string} [workspaceRoot] - Base for workspace-relative paths.
  * @returns {Array<ConflictTarget>}
  */
-function targets(toolName, args) {
+function targets(toolName, args, workspaceRoot) {
   const a = args && typeof args === "object" ? args : {};
   switch (toolName) {
     case "write_file":
     case "edit_file":
     case "delete_files": {
-      const p = normalizePath(a.path);
-      return p ? [{ type: "file", path: p }] : [{ type: "workspace" }];
+      const p = resolveToolPath(workspaceRoot, a.path);
+      return p ? [{ type: "file", path: p }] : [{ type: "unbounded" }];
     }
     case "run_command":
     case "agent":
-      return [{ type: "workspace" }];
+      return [{ type: "unbounded" }];
     default:
-      // MCP tools have unknown side effects; treat them as workspace-wide.
-      return toolName.startsWith("mcp__") ? [{ type: "workspace" }] : [];
+      return toolName.startsWith("mcp__") ? [{ type: "unbounded" }] : [];
   }
 }
 
 /**
- * Whether two targets can interfere with each other. A workspace-wide target
+ * Whether two targets can interfere with each other. An unbounded target
  * always interferes; two file targets interfere when they are the same path or
  * one is a parent directory of the other (delete_files targets directories).
  *
@@ -87,12 +71,14 @@ function targets(toolName, args) {
  * @returns {boolean}
  */
 function overlaps(a, b) {
-  if (a.type === "workspace" || b.type === "workspace") return true;
-  const p = a.path || "";
-  const q = b.path || "";
-  if (!p || !q) return true;
-  if (p === q) return true;
-  return p.startsWith(q + "/") || q.startsWith(p + "/");
+  if (a.type === "unbounded" || b.type === "unbounded") return true;
+  if (!a.path || !b.path) return true;
+  // Fold case on platforms where case-insensitive filesystems are common.
+  const fold = (/** @type {string} */ p) => process.platform === "linux" ? p : p.toLowerCase();
+  const p = fold(a.path);
+  const q = fold(b.path);
+  const prefix = (/** @type {string} */ p) => p.endsWith(path.sep) ? p : p + path.sep;
+  return p === q || p.startsWith(prefix(q)) || q.startsWith(prefix(p));
 }
 
 /**
@@ -102,10 +88,11 @@ function overlaps(a, b) {
  * @param {string} selfChatId - The chat about to run `toolName`.
  * @param {string} toolName
  * @param {Record<string, any>} [args]
+ * @param {string} [workspaceRoot] - Base for workspace-relative paths.
  * @returns {Array<Conflict>}
  */
-function findConflicts(activity, selfChatId, toolName, args) {
-  const mine = targets(toolName, args);
+function findConflicts(activity, selfChatId, toolName, args, workspaceRoot) {
+  const mine = targets(toolName, args, workspaceRoot);
   if (mine.length === 0) return [];
   /** @type {Array<Conflict>} */
   const conflicts = [];
@@ -118,9 +105,7 @@ function findConflicts(activity, selfChatId, toolName, args) {
         chatId: other.chatId,
         chatTitle: other.chatTitle,
         toolName: other.toolName,
-        target: (hit.type === "workspace" || theirs.type === "workspace")
-          ? "the workspace"
-          : (theirs.path || hit.path || "a file"),
+        target: theirs.path || "",
       });
       break; // one warning per other chat is enough
     }
@@ -136,8 +121,9 @@ function findConflicts(activity, selfChatId, toolName, args) {
  */
 function describeConflict(conflict) {
   const title = conflict.chatTitle || "Another chat";
-  const verb = conflict.toolName === "run_command" ? "is running a command in" : "is modifying";
-  return "Chat \u201c" + title + "\u201d " + verb + " " + conflict.target + " right now.";
+  const action = conflict.toolName === "run_command" ? "is running a command"
+    : conflict.target ? "is modifying " + conflict.target : "is running " + conflict.toolName;
+  return "Chat \u201c" + title + "\u201d " + action + " right now.";
 }
 
-module.exports = { targets, overlaps, findConflicts, describeConflict, normalizePath };
+module.exports = { targets, overlaps, findConflicts, describeConflict };

@@ -1,9 +1,10 @@
 const vscode = require("vscode");
-const path = require("path");
 const fs = require("fs");
+const path = require("path");
 const { MCP_DIAGNOSTICS_SCHEME } = require("../config/mcp-diagnostics-editor");
 const { DEFAULT_TIMEOUT_SECONDS, startShellCommand } = require("./background-jobs");
 const { isCommandLogPath } = require("./command-log");
+const { resolveToolPath } = require("./paths");
 
 /** @typedef {ReturnType<typeof import("./background-jobs").createBackgroundJobs>} BackgroundJobs */
 /** @typedef {{backgroundJobs: BackgroundJobs, trackBackground?: () => () => void,
@@ -25,26 +26,28 @@ const { isCommandLogPath } = require("./command-log");
  */
 async function executeToolCall(toolName, args, signal, onProgress, options) {
   signal?.throwIfAborted();
-  const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || "";
+  const workspaceRoot = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
 
   switch (toolName) {
     case "read_file":
-      return readFile(workspaceRoot, args.path, args.offset, args.limit, signal, args.byte_offset);
-
     case "write_file":
-      return writeFile(workspaceRoot, args.path, args.content);
-
     case "edit_file":
-      return editFile(workspaceRoot, args.path, args.oldText, args.newText);
-
-    case "delete_files":
-      return deleteFiles(workspaceRoot, args.path, args.recursive);
+    case "delete_files": {
+      const fullPath = resolveToolPath(workspaceRoot, args.path);
+      if (!fullPath) return pathError(workspaceRoot);
+      if (toolName === "read_file") {
+        return readFile(fullPath, args.path, args.offset, args.limit, signal, args.byte_offset);
+      }
+      if (toolName === "write_file") return writeFile(fullPath, args.path, args.content);
+      if (toolName === "edit_file") return editFile(fullPath, args.path, args.oldText, args.newText);
+      return deleteFiles(fullPath, args.path, args.recursive);
+    }
 
     case "get_selection":
       return getSelection();
 
     case "search_code":
-      return searchCode(args.pattern, args.include, args.exclude, signal, onProgress);
+      return searchCode(workspaceRoot, args.path, args.pattern, args.include, args.exclude, signal, onProgress);
 
     case "list_files":
       return listFiles(workspaceRoot, args.path);
@@ -67,6 +70,13 @@ async function executeToolCall(toolName, args, signal, onProgress, options) {
 }
 
 // ── tool implementations ───────────────────────────────────
+
+/** @param {string | undefined} workspaceRoot @param {string} [argument] */
+function pathError(workspaceRoot, argument = "path") {
+  return workspaceRoot
+    ? `Error: ${argument} must be an absolute or workspace-relative path.`
+    : `Error: ${argument} must be an absolute path when no workspace folder is open.`;
+}
 
 const LOG_PAGE_BYTES = 32 * 1024;
 
@@ -160,7 +170,7 @@ function describeUnreadRange(readStart, readEnd, totalLines) {
 
 /**
  * Read a numbered range without truncating individual lines.
- * @param {string} root
+ * @param {string} fullPath
  * @param {string} filePath
  * @param {number} [offset] - 1-based line number to start from (default 1)
  * @param {number} [limit] - Lines to read (default 500, maximum 2000)
@@ -168,8 +178,7 @@ function describeUnreadRange(readStart, readEnd, totalLines) {
  * @param {number} [byteOffset] - Zero-based continuation for managed command logs only.
  * @returns {Promise<string>}
  */
-async function readFile(root, filePath, offset, limit, signal, byteOffset) {
-  const fullPath = path.resolve(root, filePath);
+async function readFile(fullPath, filePath, offset, limit, signal, byteOffset) {
   if (!fs.existsSync(fullPath)) {
     return `Error: file not found: ${filePath}`;
   }
@@ -216,13 +225,11 @@ function formatFileRange(filePath, start, totalLines, slice) {
 
 /**
  * Create a new file or completely overwrite an existing file.
- * @param {string} root
+ * @param {string} fullPath
  * @param {string} filePath
  * @param {string} [content]
  */
-function writeFile(root, filePath, content) {
-  const fullPath = path.resolve(root, filePath);
-  const fs = require("fs");
+function writeFile(fullPath, filePath, content) {
 
   // Create parent dirs if needed
   const dir = path.dirname(fullPath);
@@ -242,14 +249,12 @@ function writeFile(root, filePath, content) {
 /**
  * Make a targeted edit by finding an exact text match and replacing it.
  * oldText must match exactly and be unique in the file.
- * @param {string} root
+ * @param {string} fullPath
  * @param {string} filePath
  * @param {string} oldText
  * @param {string} newText
  */
-function editFile(root, filePath, oldText, newText) {
-  const fullPath = path.resolve(root, filePath);
-  const fs = require("fs");
+function editFile(fullPath, filePath, oldText, newText) {
 
   if (!fs.existsSync(fullPath)) {
     return `Error: file not found: ${filePath}`;
@@ -291,13 +296,11 @@ function editFile(root, filePath, oldText, newText) {
 
 /**
  * Delete a file or directory (recursively).
- * @param {string} root
+ * @param {string} fullPath
  * @param {string} filePath
  * @param {boolean} [recursive] - Allow deleting non-empty directories
  */
-function deleteFiles(root, filePath, recursive) {
-  const fullPath = path.resolve(root, filePath);
-  const fs = require("fs");
+function deleteFiles(fullPath, filePath, recursive) {
 
   if (!fs.existsSync(fullPath)) {
     return `Error: not found: ${filePath}`;
@@ -337,11 +340,10 @@ function getSelection() {
 }
 
 /**
- * Search workspace for a literal pattern using the VSCode workspace API.
+ * Search open workspace folders or an explicit directory for a literal pattern.
  *
- * Glob semantics are VSCode's, passed through verbatim (see the tool
- * definition for the contract). No file cap — findFiles scans everything, so a
- * definitive "No matches found." is never a false negative.
+ * Glob semantics are VSCode's (see the tool definition for the contract).
+ * Enumeration is left to findFiles; the scan budget applies to content reads.
  *
  * Two honest limits bound worst-case cost:
  * - Collection stops early at MAX_MATCHES: a broad pattern (e.g. ":") returns
@@ -359,6 +361,8 @@ function getSelection() {
  * Progress: onProgress is invoked every PROGRESS_INTERVAL scanned files with
  * (scanned, total) so the caller can show live status in the webview.
  *
+ * @param {string | undefined} root - First workspace folder, if open.
+ * @param {unknown} dirPath - Optional absolute or workspace-relative search directory.
  * @param {string} pattern
  * @param {string} [include] - comma-separated globs of files to search
  * @param {string} [exclude] - comma-separated globs of files to skip
@@ -367,9 +371,17 @@ function getSelection() {
  *   progress updates (scanned files, total files from findFiles)
  * @returns {Promise<string>}
  */
-async function searchCode(pattern, include, exclude, signal, onProgress) {
-  if (!pattern || !pattern.trim()) {
+async function searchCode(root, dirPath, pattern, include, exclude, signal, onProgress) {
+  if (typeof pattern !== "string" || !pattern.trim()) {
     return "Error: pattern is required.";
+  }
+
+  const directory = dirPath === undefined ? undefined : resolveToolPath(root, dirPath);
+  if (!directory && (dirPath !== undefined || !root)) return pathError(root);
+  if (directory) {
+    const stat = await fs.promises.stat(directory).catch(() => undefined);
+    signal?.throwIfAborted();
+    if (!stat?.isDirectory()) return `Error: not an accessible directory: ${directory}`;
   }
 
   const {
@@ -383,6 +395,7 @@ async function searchCode(pattern, include, exclude, signal, onProgress) {
     PROGRESS_INTERVAL,
   } = require("./search");
   const includeGlob = buildIncludeGlob(include);
+  const scope = directory ? new vscode.RelativePattern(vscode.Uri.file(directory), includeGlob) : includeGlob;
   const excludeGlob = buildExcludeGlob(exclude);
 
   if (signal && signal.aborted) throw abortError();
@@ -394,14 +407,15 @@ async function searchCode(pattern, include, exclude, signal, onProgress) {
 
   let files;
   try {
-    files = await vscode.workspace.findFiles(includeGlob, excludeGlob, undefined, cts.token);
+    files = await vscode.workspace.findFiles(scope, excludeGlob, undefined, cts.token);
   } catch {
-    if (cts.token.isCancellationRequested) throw abortError();
+    if (signal?.aborted || cts.token.isCancellationRequested) throw abortError();
     return `Error: invalid search glob (include: '${include ?? ""}', exclude: '${exclude ?? ""}'). Use VSCode glob syntax with '/' separators.`;
   } finally {
     if (signal) signal.removeEventListener("abort", onAbort);
     cts.dispose();
   }
+  if (signal?.aborted) throw abortError();
   if (files.length === 0) return "No files found to search.";
 
   const results = [];
@@ -426,9 +440,9 @@ async function searchCode(pattern, include, exclude, signal, onProgress) {
       const lines = Buffer.from(bytes).toString().split("\n");
       const need = MAX_MATCHES - results.length;
       const fileMatches = findMatchesInLines(lines, pattern, need);
-      const relPath = vscode.workspace.asRelativePath(file);
+      const resultPath = directory ? file.fsPath : vscode.workspace.asRelativePath(file);
       for (const m of fileMatches) {
-        results.push(`${relPath}:${m.line}: ${m.text.trim()}`);
+        results.push(`${resultPath}:${m.line}: ${m.text.trim()}`);
       }
       if (fileMatches.length >= need) {
         // At least MAX_MATCHES exist; stop scanning further files.
@@ -437,6 +451,7 @@ async function searchCode(pattern, include, exclude, signal, onProgress) {
       }
     } catch { /* skip unreadable files */ }
   }
+  if (signal?.aborted) throw abortError();
 
   if (results.length === 0) {
     if (budgetExceeded) {
@@ -461,12 +476,12 @@ function abortError() {
 
 /**
  * List files in a directory.
- * @param {string} root
- * @param {string} [dirPath] - Directory relative to root; defaults to root
+ * @param {string | undefined} root
+ * @param {string} [dirPath] - Absolute or workspace-relative directory; defaults to root.
  */
 async function listFiles(root, dirPath) {
-  const target = dirPath ? path.resolve(root, dirPath) : root;
-  const fs = require("fs");
+  const target = dirPath === undefined || dirPath === "" ? root : resolveToolPath(root, dirPath);
+  if (!target) return pathError(root);
 
   if (!fs.existsSync(target)) {
     return `Error: directory not found: ${dirPath || "."}`;
@@ -493,12 +508,13 @@ async function listFiles(root, dirPath) {
 
 /**
  * Get diagnostics (problems) from VSCode.
- * @param {string} root
+ * @param {string | undefined} root
  * @param {string} [filePath] - Restrict to a single file; omit for all files
  */
 function getDiagnostics(root, filePath) {
-  if (filePath) {
-    const fullPath = path.resolve(root, filePath);
+  if (filePath !== undefined && filePath !== "") {
+    const fullPath = resolveToolPath(root, filePath);
+    if (!fullPath) return pathError(root);
     const diags = vscode.languages.getDiagnostics(vscode.Uri.file(fullPath));
     return formatDiagnostics(filePath, diags);
   }
@@ -540,7 +556,7 @@ function formatDiagnostics(filePath, diags) {
 
 /**
  * Execute a shell command, or hand it off to the chat's background registry.
- * @param {string} root
+ * @param {string | undefined} root
  * @param {{command?: unknown, cwd?: unknown, timeout?: unknown, background?: unknown}} args
  * @param {AbortSignal} [signal]
  * @param {ExecutorOptions} [options]
@@ -550,9 +566,8 @@ async function runCommand(root, { command, cwd, timeout, background }, signal, o
   if (typeof command !== "string" || !command.trim() || command.includes("\0")) {
     return "Error: command must be a non-empty shell command.";
   }
-  if (cwd !== undefined && (typeof cwd !== "string" || cwd.includes("\0"))) {
-    return "Error: cwd must be a directory path.";
-  }
+  const workingDirectory = cwd === undefined ? root : resolveToolPath(root, cwd);
+  if (!workingDirectory) return pathError(root, "cwd");
   if (background !== undefined && typeof background !== "boolean") {
     return "Error: background must be a boolean.";
   }
@@ -560,7 +575,7 @@ async function runCommand(root, { command, cwd, timeout, background }, signal, o
   if (typeof timeoutSeconds !== "number" || !Number.isFinite(timeoutSeconds) || timeoutSeconds < 0) {
     return "Error: timeout must be a finite, non-negative number of seconds (0 disables it).";
   }
-  const commandOptions = { command, cwd: cwd ? path.resolve(root, cwd) : root, timeoutSeconds };
+  const commandOptions = { command, cwd: workingDirectory, timeoutSeconds };
   signal?.throwIfAborted();
   if (background) {
     if (!options?.backgroundJobs) return "Error: background jobs are not available in this chat.";

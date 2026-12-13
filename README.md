@@ -134,10 +134,9 @@ are not secret storage—keep API keys in the API Key field.
 Control exactly what the model sees:
 
 - **System Prompt** — custom instructions sent at the start of every conversation
-- **Auto-inject** — optional toggles to include date/time, OS, regional settings, and `AGENTS.md`
+- **Auto-inject** — toggles for date/time, operating system, and regional settings
+- **Operating system** — includes the OS, tool shell, and the absolute path of the first workspace folder (the default base for relative tool paths). If no folder is open, tells the model to use absolute paths. Turn this off to omit these details from the injected context. The path may reveal your local username or project name to the model provider.
 - **AGENTS.md** — optionally include a project instructions file (default: `AGENTS.md` in workspace root)
-
-Everything is opt-in. The model only sees what you explicitly enable.
 
 ### Tools
 
@@ -145,10 +144,10 @@ Enable only the tools you want the model to have access to:
 
 | Tool | Description |
 |---|---|
-| Read File | Read workspace files with line numbers |
+| Read File | Read files with line numbers |
 | Write File | Create, overwrite, insert, replace, or delete lines |
 | Get Selection | Current editor selection and cursor position |
-| Search Code | Literal, case-insensitive workspace search |
+| Search Code | Literal, case-insensitive search across the workspace or in a specified directory |
 | List Files | Directory listing |
 | Get Diagnostics | VSCode errors, warnings, hints |
 | Delete File | Remove files or directories |
@@ -156,6 +155,12 @@ Enable only the tools you want the model to have access to:
 | Run Command | Execute shell commands in the foreground or background |
 | Background Job Status | List this session's background jobs, or inspect one by ID (requires Run Command enabled) |
 | Stop Background Job | Stop this session's background job by ID (requires Run Command enabled) |
+
+File tools and `run_command` accept absolute paths, including outside the workspace, or paths relative to the first workspace folder. Without an open folder, use absolute paths (an explicit `cwd` for commands). `get_diagnostics` without a path still reports all diagnostics available in VS Code.
+
+`search_code` searches all open workspace folders by default. To search a specific directory, pass `path`, for example `{"pattern":"TODO","path":"C:/projects/other-repo","include":"**/*.js"}`. The globs are relative to that directory, and the matches use absolute file paths. Without an open folder, `search_code` requires an absolute `path`.
+
+The same tool approval settings apply inside and outside the workspace. Set read tools to **Ask** in **Settings → Tools** if you want to review their targets before they run.
 
 ### Background Commands
 
@@ -207,7 +212,7 @@ More than one conversation can run at the same time. The sidebar chat is the def
 - A session is shown by **one chat at a time**. Opening a session that another tab already has reveals that tab instead of forking the transcript; the session list marks such sessions.
 - **Closing a tab aborts its in-flight request**, denies pending approvals and saves the transcript. The session can then be reopened anywhere.
 - **Main editor chats survive a window reload.** Each editor panel restores its main session (or opens a fresh chat if that session was deleted). Agent tabs aren't restored, but saved agent conversations are still available in Sessions.
-- Chats share the workspace, so they can touch the same files. When another chat is modifying the same file (or running a command) at the moment you are asked to approve a tool, the approval card **warns you** — nothing is blocked, you decide. Context comes from the editor, though: `get_selection` reads the *active* editor, whichever chat asked.
+- Chats can touch the same files, inside or outside the workspace. When another chat is modifying the same file (or running a command) at the moment you are asked to approve a tool, the approval card **warns you** — nothing is blocked, you decide. Context comes from the editor, though: `get_selection` reads the *active* editor, whichever chat asked.
 - Sessions remember their model and any explicit reasoning override. Picking a model also updates the default model for new chats; picking a reasoning level does not change the configured default.
 
 ## Keyboard Shortcuts

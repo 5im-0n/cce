@@ -18,9 +18,10 @@ const { targets, findConflicts, describeConflict } = require("./conflict");
  */
 
 /**
+ * @param {() => string | undefined} [getWorkspaceRoot] - Base for relative paths.
  * @returns {ActivityRegistry}
  */
-function createActivityRegistry() {
+function createActivityRegistry(getWorkspaceRoot) {
   /** @type {Map<string, import("./conflict").ChatActivity>} */
   const inFlight = new Map();
   /** @type {Set<import("./conflict").ChatActivity>} */
@@ -40,7 +41,7 @@ function createActivityRegistry() {
      * @param {Record<string, any>} args
      */
     start(chatId, chatTitle, toolName, args) {
-      const list = targets(toolName, args);
+      const list = targets(toolName, args, getWorkspaceRoot?.());
       if (list.length === 0) {
         inFlight.delete(chatId);
         return;
@@ -62,7 +63,7 @@ function createActivityRegistry() {
      * @returns {Array<string>} One warning line per conflicting chat.
      */
     warningsFor(chatId, toolName, args) {
-      const conflicts = findConflicts([...inFlight.values(), ...background], chatId, toolName, args);
+      const conflicts = findConflicts([...inFlight.values(), ...background], chatId, toolName, args, getWorkspaceRoot?.());
       const byChat = new Map();
       for (const conflict of conflicts) {
         if (!byChat.has(conflict.chatId)) byChat.set(conflict.chatId, describeConflict(conflict));

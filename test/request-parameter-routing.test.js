@@ -47,6 +47,8 @@ const model = {
  * @param {any} options.provider - Fake provider whose `chat` records calls.
  * @param {any} [options.compaction] - Compaction settings.
  * @param {any} [options.plan] - Compaction plan returned by planCompaction.
+ * @param {boolean} [options.includeOS] - Whether the operating system context toggle is on.
+ * @param {string[]} [options.workspacePaths] - Open workspace folder paths, in VS Code order.
  * @param {(options: any) => Promise<string>} [options.runAgent] - Host agent runner.
  */
 function setupController(options) {
@@ -58,7 +60,7 @@ function setupController(options) {
     getApiKey: async () => "key",
     getSystemPrompt: () => "",
     getUseAgentsMd: () => false,
-    getContextFlags: () => ({ includeDate: false, includeOS: false, includeRegion: false }),
+    getContextFlags: () => ({ includeDate: false, includeOS: options.includeOS ?? false, includeRegion: false }),
     getToolSettings: () => ({}),
     getCompaction: () => options.compaction || { mode: "off", threshold: 300000, keepTurns: 10 },
     getSessions: () => sessions,
@@ -74,7 +76,10 @@ function setupController(options) {
   };
 
   stubs = {
-    vscode: { workspace: { workspaceFolders: undefined }, window: { showWarningMessage: async () => undefined } },
+    vscode: {
+      workspace: { workspaceFolders: options.workspacePaths?.map((fsPath) => ({ uri: { fsPath } })) },
+      window: { showWarningMessage: async () => undefined },
+    },
     [file("src/config/Settings.js")]: settings,
     [file("src/config/log.js")]: { get: () => ({ appendLine() {} }) },
     [file("src/config/sessionStore.js")]: {
@@ -169,6 +174,47 @@ test("main chat and recursive tool-loop sends both receive per-model parameters"
   const toolMessage = requests[1].find((m) => m.role === "tool");
   assert.equal(toolMessage.content, "tool result");
 });
+
+for (const { label, includeOS, workspacePaths, expected } of [
+  {
+    label: "uses the first workspace folder when enabled",
+    includeOS: true,
+    workspacePaths: [path.resolve("project one"), path.resolve("project two")],
+    expected: `Tool base directory: ${path.resolve("project one")}`,
+  },
+  {
+    label: "requires absolute paths when enabled and no folder is open",
+    includeOS: true,
+    workspacePaths: undefined,
+    expected: "Tool base directory: No workspace folder open — use absolute paths.",
+  },
+  {
+    label: "omits the workspace path when disabled",
+    includeOS: false,
+    workspacePaths: [path.resolve("project one")],
+    expected: undefined,
+  },
+]) {
+  test(`Operating system context ${label}`, async () => {
+    const requests = [];
+    const provider = { chat: async (messages) => {
+      requests.push(messages);
+      return { text: "Finished" };
+    } };
+    const { controller } = setupController({ provider, includeOS, workspacePaths });
+    controller.handleMessage({ type: "sendMessage", messageId: "message", text: "Hello" });
+    await new Promise((resolve) => setImmediate(resolve));
+
+    assert.equal(requests.length, 1);
+    const prompt = requests[0].find((m) => m.role === "system")?.content || "";
+    const lines = prompt.split("\n");
+    assert.deepEqual(lines.filter((line) => line.startsWith("Tool base directory:")), expected ? [expected] : []);
+    for (const folder of includeOS ? workspacePaths?.slice(1) || [] : workspacePaths || []) {
+      assert.ok(!prompt.includes(folder));
+    }
+    assert.equal(lines.includes(`Platform/OS: ${process.platform}`), includeOS);
+  });
+}
 
 test("a custom chat selection reaches the provider without changing its case", async () => {
   const requests = [];

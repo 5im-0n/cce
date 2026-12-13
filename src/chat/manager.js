@@ -49,7 +49,7 @@ function createChatManager(context) {
   /** @type {Set<Promise<void>>} */
   const pendingCloses = new Set();
   const ownership = createOwnership();
-  const activity = createActivityRegistry();
+  const activity = createActivityRegistry(() => vscode.workspace?.workspaceFolders?.[0]?.uri.fsPath);
   // Reservations belong to jobs, not tabs: a closed chat may still have work
   // unwinding, and it must occupy its slot until that work actually settles.
   let agentJobCount = 0;

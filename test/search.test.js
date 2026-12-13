@@ -197,6 +197,9 @@ test("search_code definition documents glob semantics and no fileTypes", () => {
 
   const props = searchCode.function.parameters.properties;
   assert.ok(!("fileTypes" in props), "fileTypes should be removed");
+  assert.equal(props.path.type, "string");
+  assert.match(props.path.description, /outside the workspace/);
+  assert.deepEqual(searchCode.function.parameters.required, ["pattern"]);
   assert.ok("include" in props, "include should be documented");
   assert.ok("exclude" in props, "exclude should be documented");
 

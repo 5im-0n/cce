@@ -2,6 +2,8 @@ const { describeShellForModel } = require("./shellInfo");
 const { MAX_MATCHES, MAX_FILES_SCANNED } = require("./search");
 const { isBackgroundJobTool } = require("./approval");
 
+const PATH_SCOPE = "Use an absolute path (which may be outside the workspace) or a path relative to the first workspace folder. Without an open folder, use an absolute path.";
+
 /**
  * @typedef {Object} ToolDefinition
  * @property {"function"} type
@@ -25,13 +27,13 @@ const TOOL_DEFINITIONS = [
     function: {
       name: "read_file",
       description:
-        "Read a workspace file or a temporary command log. For workspace files, returns complete numbered lines (default 500, maximum 2000). For command logs, returns a bounded page and a byte_offset to continue if more output is available.",
+        "Read a file or a temporary command log. For regular files, returns complete numbered lines (default 500, maximum 2000). For command logs, returns a bounded page and a byte_offset to continue if more output is available.",
       parameters: {
         type: "object",
         properties: {
           path: {
             type: "string",
-            description: "Path relative to the workspace root, or the absolute path of a temporary command output log.",
+            description: `File or command log to read. ${PATH_SCOPE}`,
           },
           offset: {
             type: "number",
@@ -67,11 +69,11 @@ const TOOL_DEFINITIONS = [
     type: "function",
     function: {
       name: "search_code",
-      description: `Search the workspace for a literal pattern (case-insensitive). Returns matching file paths, line numbers, and content.
+      description: `Search all open workspace folders or an explicit directory for a literal pattern (case-insensitive). Returns matching file paths, line numbers, and content. Results use absolute paths when you supply a directory.
 
-Glob semantics follow VSCode exactly: use '/' path separators (never backslash). '*' matches within one path segment, '**' matches across directories, '{a,b}' lists alternatives, '?' matches one character. Pass comma-separated globs to combine patterns; multiple globs are treated as a {a,b} union.
+Globs are relative to the search root. Use VSCode glob syntax with '/' separators (never backslash). '*' matches within one path segment, '**' matches across directories, '{a,b}' lists alternatives, '?' matches one character. Pass comma-separated globs to combine patterns; multiple globs are treated as a {a,b} union.
 
-include: comma-separated globs of files to search (default: all files). Remember '*' does not cross '/': '*.ts' matches only .ts files in the workspace root, '**/*.ts' includes subdirectories.
+include: comma-separated globs of files to search (default: all files). Remember '*' does not cross '/': '*.ts' matches only .ts files at the search root, '**/*.ts' includes subdirectories.
 
 exclude: comma-separated globs of files to skip. If omitted, the workspace files.exclude setting applies (same as VSCode search). Nothing is excluded automatically — node_modules, .git, build output, etc. are searched unless you exclude them. Searching without an exclude scans node_modules and build output, which is slow and can exhaust the scan budget described below.
 
@@ -83,6 +85,10 @@ The scan stops after ${MAX_FILES_SCANNED.toLocaleString("en-US")} files; results
             type: "string",
             description:
               "Literal string to find (matched case-insensitively)",
+          },
+          path: {
+            type: "string",
+            description: `Optional search directory. Omit to search all open workspace folders. ${PATH_SCOPE}`,
           },
           include: {
             type: "string",
@@ -104,14 +110,13 @@ The scan stops after ${MAX_FILES_SCANNED.toLocaleString("en-US")} files; results
     function: {
       name: "list_files",
       description:
-        "List files and directories in the workspace. Returns an array of relative paths.",
+        "List the immediate files and directories in a directory. Returns entry names.",
       parameters: {
         type: "object",
         properties: {
           path: {
             type: "string",
-            description:
-              "Directory path relative to workspace root. Defaults to root.",
+            description: `Directory to list. Defaults to the first workspace folder. ${PATH_SCOPE}`,
           },
         },
       },
@@ -122,14 +127,13 @@ The scan stops after ${MAX_FILES_SCANNED.toLocaleString("en-US")} files; results
     function: {
       name: "get_diagnostics",
       description:
-        "Get VSCode diagnostic messages (errors, warnings, hints) for a file or the entire workspace.",
+        "Get VSCode diagnostic messages (errors, warnings, hints) for a file or all files with diagnostics.",
       parameters: {
         type: "object",
         properties: {
           path: {
             type: "string",
-            description:
-              "Optional file path relative to workspace root. If omitted, returns diagnostics for all files.",
+            description: `Optional file to check. Omit to return diagnostics for all files. ${PATH_SCOPE}`,
           },
         },
       },
@@ -140,7 +144,7 @@ The scan stops after ${MAX_FILES_SCANNED.toLocaleString("en-US")} files; results
     function: {
       name: "run_command",
       description:
-        "Execute a shell command in the workspace root. By default, wait for the command and return stdout and stderr. " +
+        "Execute a shell command in a specified directory or the first workspace folder. By default, wait for the command and return stdout and stderr. " +
         "If background is true, return a job ID immediately and report status and the temporary log path when the job ends. " +
         "Keep working on anything that does not need the result. End your reply rather than polling; automatic follow-ups report status only and cannot use tools. " +
         "When output is shortened, use read_file on the reported temporary log path for the complete captured stdout and stderr. " +
@@ -154,8 +158,7 @@ The scan stops after ${MAX_FILES_SCANNED.toLocaleString("en-US")} files; results
           },
           cwd: {
             type: "string",
-            description:
-              "Working directory for the command. Defaults to workspace root.",
+            description: `Working directory. Defaults to the first workspace folder, if open. ${PATH_SCOPE}`,
           },
           background: {
             type: "boolean",
@@ -245,7 +248,7 @@ The scan stops after ${MAX_FILES_SCANNED.toLocaleString("en-US")} files; results
         properties: {
           path: {
             type: "string",
-            description: "Path to the file, relative to the workspace root. Parent directories are created automatically if needed.",
+            description: `File to write. Parent directories are created automatically if needed. ${PATH_SCOPE}`,
           },
           content: {
             type: "string",
@@ -271,7 +274,7 @@ The scan stops after ${MAX_FILES_SCANNED.toLocaleString("en-US")} files; results
         properties: {
           path: {
             type: "string",
-            description: "Path to the file, relative to the workspace root.",
+            description: `File to edit. ${PATH_SCOPE}`,
           },
           oldText: {
             type: "string",
@@ -291,13 +294,13 @@ The scan stops after ${MAX_FILES_SCANNED.toLocaleString("en-US")} files; results
     function: {
       name: "delete_files",
       description:
-        "Delete a file or directory (recursively) in the workspace. Use with caution.",
+        "Delete a file or directory (recursively). Use with caution.",
       parameters: {
         type: "object",
         properties: {
           path: {
             type: "string",
-            description: "Path to the file or directory, relative to the workspace root.",
+            description: `File or directory to delete. ${PATH_SCOPE}`,
           },
           recursive: {
             type: "boolean",

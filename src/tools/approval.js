@@ -29,7 +29,7 @@ const READ_TOOLS = new Set([
   "background_job_status",
 ]);
 
-/** Tools that modify workspace files or background job state. */
+/** Tools that modify files or background job state. */
 const MODIFY_TOOLS = new Set(["write_file", "edit_file", "delete_files", "stop_background_job"]);
 
 /** Tools with arbitrary/unbounded side effects (shell, sub-agents). */

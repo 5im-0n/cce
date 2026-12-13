@@ -1054,6 +1054,11 @@ function createChatController(options) {
         contextParts.push("Platform/OS: " + process.platform);
         // Shell used by the run_command tool (child_process.exec), not the user's terminal
         contextParts.push(describeShellBrief());
+        const workspaceRoot = vscode.workspace?.workspaceFolders?.[0]?.uri.fsPath;
+        // Keep a folder name containing line breaks on one context line.
+        contextParts.push(workspaceRoot
+          ? "Tool base directory: " + workspaceRoot.replace(/\r/g, "\\r").replace(/\n/g, "\\n")
+          : "Tool base directory: No workspace folder open — use absolute paths.");
       }
       if (contextFlags.includeRegion !== false) {
         contextParts.push("Locale: " + (Intl.DateTimeFormat().resolvedOptions().locale || "unknown") + ", Timezone: " + (Intl.DateTimeFormat().resolvedOptions().timeZone || "unknown"));

@@ -1059,7 +1059,7 @@
     var agentsMdPathEl = document.getElementById('agentsMdPath');
     var CTX_FLAGS = [
       { flag: 'includeDate', label: 'Current date & time', desc: 'Let the model know the current date and time.' },
-      { flag: 'includeOS', label: 'Operating system', desc: 'Tell the model which OS and platform you are on.' },
+      { flag: 'includeOS', label: 'Operating system', desc: 'Share your OS, tool shell, and the absolute path of the first workspace folder with the model.' },
       { flag: 'includeRegion', label: 'Regional settings', desc: 'Tell the model your locale, language, and timezone.' }
     ];
 
@@ -1127,15 +1127,15 @@
     });
 
     var TOOL_DEFS = [
-      { name: 'read_file', label: 'Read File', desc: 'Read contents of workspace files.', risk: 'read' },
+      { name: 'read_file', label: 'Read File', desc: 'Read files, including outside the workspace.', risk: 'read' },
       { name: 'get_selection', label: 'Get Selection', desc: 'Get the current editor selection and cursor position.', risk: 'read' },
-      { name: 'search_code', label: 'Search Code', desc: 'Search workspace for literal patterns (case-insensitive).', risk: 'read' },
-      { name: 'list_files', label: 'List Files', desc: 'List files and directories in the workspace.', risk: 'read' },
+      { name: 'search_code', label: 'Search Code', desc: 'Search the workspace or any specified directory for literal text (case-insensitive).', risk: 'read' },
+      { name: 'list_files', label: 'List Files', desc: 'List entries in a directory, including outside the workspace.', risk: 'read' },
       { name: 'get_diagnostics', label: 'Get Diagnostics', desc: 'Read VSCode errors, warnings, and hints.', risk: 'read' },
-      { name: 'write_file', label: 'Write File', desc: 'Create a new file or completely overwrite an existing file.', risk: 'modify' },
-      { name: 'edit_file', label: 'Edit File', desc: 'Make targeted edits by finding exact text and replacing it.', risk: 'modify' },
-      { name: 'delete_files', label: 'Delete File', desc: 'Delete a file or directory from the workspace. Use with caution.', risk: 'modify' },
-      { name: 'run_command', label: 'Run Command', desc: 'Execute shell commands in the foreground or background. Includes checking and stopping approved background jobs. Use with caution.', risk: 'dangerous' },
+      { name: 'write_file', label: 'Write File', desc: 'Create or overwrite a file, including outside the workspace.', risk: 'modify' },
+      { name: 'edit_file', label: 'Edit File', desc: 'Find and replace exact text in a file, including outside the workspace.', risk: 'modify' },
+      { name: 'delete_files', label: 'Delete File', desc: 'Delete a file or directory, including outside the workspace. Use with caution.', risk: 'modify' },
+      { name: 'run_command', label: 'Run Command', desc: 'Run foreground or background shell commands, including outside the workspace. Includes checking and stopping approved background jobs. Use with caution.', risk: 'dangerous' },
       { name: 'agent', label: 'Sub-Agents (experimental)', desc: 'Spawn parallel sub-agents, one tab each, on multiple independent tasks simultaneously. Off by default — every sub-agent asks for its own tool approvals in its own tab.', risk: 'dangerous', offByDefault: true }
     ];
 
