@@ -65,7 +65,7 @@ test("Responses overrides generated effort unchanged and preserves summary and c
   assert.deepEqual(body.reasoning, { effort: "xHigh", summary: "auto" });
   assert.equal(body.instructions, "Be helpful");
   assert.deepEqual(body.input, [{ role: "user", content: "Hi" }]);
-  assert.deepEqual(body.tools, [{ type: "function", name: "read_file", description: "Read", parameters: { type: "object" } }]);
+  assert.deepEqual(body.tools, [{ type: "function", name: "read_file", description: "Read", parameters: { type: "object" }, strict: false }]);
   assert.equal(body.max_output_tokens, 5000);
   assert.equal(body.store, false);
   assert.equal(body.stream, true);
