@@ -315,10 +315,12 @@ function toDisplayTranscript(messages) {
   for (const message of messages) {
     if (!message || typeof message !== "object") continue;
     if (message.role === "user") {
-      // App-written completion reports stay in the model's history, but the
-      // webview already shows the job box and the reply, so they are not
-      // rendered as user bubbles.
-      if (message.synthetic === true) continue;
+      // App-written completion reports render as ordinary user bubbles; the
+      // host-only `synthetic` marker keeps them out of edit targeting.
+      if (message.synthetic === true) {
+        out.push({ role: "user", content: message.content, synthetic: true });
+        continue;
+      }
       out.push({ role: "user", content: message.content, id: message.id, images: message.images || [] });
       continue;
     }

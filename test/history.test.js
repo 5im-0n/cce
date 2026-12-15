@@ -235,13 +235,18 @@ test("toDisplayTranscript keeps user/assistant text and notice markers only", ()
   ]);
 });
 
-test("toDisplayTranscript filters app-written completion reports out of user bubbles", () => {
+test("toDisplayTranscript renders app-written completion reports as user entries with their marker", () => {
   const history = toDisplayTranscript([
     { role: "user", content: "run the tests", id: "m1", images: [] },
-    { role: "user", content: "CCE background command completion (not a user request):\n{}", synthetic: true, jobId: "j1" },
+    { role: "user", content: "CCE background command completion:\n{}", synthetic: true, jobId: "j1" },
     { role: "assistant", content: "Tests are failing." },
   ]);
-  assert.deepEqual(history.map((m) => m.content), ["run the tests", "Tests are failing."]);
+  assert.deepEqual(history, [
+    { role: "user", content: "run the tests", id: "m1", images: [] },
+    { role: "user", content: "CCE background command completion:\n{}", synthetic: true },
+    { role: "assistant", content: "Tests are failing." },
+  ]);
+  assert.equal(history[1].id, undefined, "a synthetic report is not an editable message id");
 });
 
 // ── trimRounds ─────────────────────────────────────────────

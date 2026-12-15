@@ -157,6 +157,40 @@ test("history rebuilds inline boxes without treating an old running snapshot as 
   assert.deepEqual(pane.messages.querySelectorAll(".tool-call"), [box]);
 });
 
+test("a completion report renders as a user bubble without an edit pencil", () => {
+  const pane = setup()();
+  const report = "CCE background command completion:\n{\"job_id\":\"j\"}";
+  pane.receive({ type: "historyRestored", messages: [{ role: "user", id: "u1", content: "run the tests", images: [] }] });
+  pane.receive({ type: "userMessage", messageId: "background-1", text: report, synthetic: true });
+  const bubbles = pane.messages.querySelectorAll(".message.user");
+  assert.equal(bubbles.length, 2);
+  assert.equal(bubbles[1].textContent, report, "the notice is shown like a normal user turn");
+  assert.equal(bubbles[1].classList.contains("synthetic"), true);
+  assert.equal(bubbles[1].dataset.msgId, undefined, "a completion report is not an editable message");
+  assert.equal(bubbles[1].querySelector(".edit-btn"), null);
+  assert.equal(bubbles[0].classList.contains("editable"), true, "the last real user message stays editable");
+  assert.equal(bubbles[0].querySelector(".edit-btn") !== null, true);
+  pane.receive({ type: "backgroundTurnStarted", messageId: "background-1" });
+  assert.equal(bubbles[0].classList.contains("editable"), false, "no pencil while the wake turn streams");
+  pane.receive({ type: "partialResponse", messageId: "background-1", text: "Done." });
+  pane.receive({ type: "responseComplete", messageId: "background-1" });
+  pane.receive({ type: "busyChanged", busy: false });
+  assert.equal(bubbles[0].classList.contains("editable"), true, "the pencil comes back to the real user message");
+  assert.equal(bubbles[1].classList.contains("editable"), false);
+
+  pane.receive({ type: "historyRestored", messages: [
+    { role: "user", id: "u1", content: "run the tests", images: [] },
+    { role: "user", content: report, synthetic: true },
+    { role: "assistant", content: "Done." },
+  ] });
+  const restored = pane.messages.querySelectorAll(".message.user");
+  assert.equal(restored.length, 2);
+  assert.equal(restored[1].textContent, report);
+  assert.equal(restored[1].classList.contains("synthetic"), true);
+  assert.equal(restored[1].dataset.msgId, undefined);
+  assert.equal(restored[0].querySelector(".edit-btn") !== null, true, "the real user message keeps the pencil after replay");
+});
+
 test("stopping a job is separate from cancelling an assistant-only follow-up", () => {
   const pane = setup()();
   pane.input.value = "unsent draft";

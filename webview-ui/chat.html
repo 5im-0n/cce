@@ -1329,7 +1329,10 @@
     // Re-run whenever the transcript or streaming state changes: give the
     // most recent user message a pencil (hidden while a response streams).
     function refreshEditButtons() {
-      var els = messagesEl.querySelectorAll(".message.user");
+      // Host-written notices (background completion reports) are not editable.
+      var els = Array.prototype.filter.call(messagesEl.querySelectorAll(".message.user"), function (el) {
+        return !el.classList.contains("synthetic");
+      });
       els.forEach(function (el) {
         el.classList.remove("editable");
         var b = el.querySelector(".edit-btn");
@@ -1347,7 +1350,7 @@
     }
 
     // ── message rendering ──
-    function addMsg(role, text, msgId, append, images) {
+    function addMsg(role, text, msgId, append, images, synthetic) {
       var es = messagesEl.querySelector(".empty-state");
       if (es) es.remove();
 
@@ -1356,8 +1359,8 @@
         renderAssistant(streamingEl);
       } else {
         var el = document.createElement("div");
-        el.className = "message " + role;
-        if (msgId) el.dataset.msgId = msgId;
+        el.className = "message " + role + (synthetic ? " synthetic" : "");
+        if (msgId && !synthetic) el.dataset.msgId = msgId;
         if (role === "assistant") {
           // Born finished: only restored history reaches this branch.
           el._rt = text;
@@ -1952,7 +1955,7 @@
         } else {
           msgs.forEach(function (msg) {
             if (msg.role === 'user') {
-              addMsg('user', msg.content, msg.id, false, msg.images);
+              addMsg('user', msg.content, msg.id, false, msg.images, msg.synthetic === true);
             } else if (msg.role === 'assistant') {
               addMsg('assistant', msg.content);
             } else if (msg.role === 'background_job' && msg.job && msg.job.id) {
@@ -2055,7 +2058,10 @@
         showThinking("Thinking", m.messageId);
         setBusy(true);
       } else if (m.type === "userMessage") {
-        addMsg("user", m.text, m.messageId);
+        addMsg("user", m.text, m.messageId, false, undefined, m.synthetic === true);
+        // A host bubble changes which user message is the most recent editable
+        // one; a synthetic completion report must not take the pencil away.
+        refreshEditButtons();
       } else if (m.type === "partialResponse") {
         hideThinking();
         if (currentMode !== "text") {

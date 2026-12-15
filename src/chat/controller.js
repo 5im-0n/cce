@@ -232,7 +232,9 @@ function createChatController(options) {
    * A completion report is an ordinary transcript user message (it carries a
    * `synthetic` marker for the host, never sent to the model) written once at
    * its point in history. Later turns replay it in place like any other user
-   * message; it is never re-derived or re-appended at the end.
+   * message; it is never re-derived or re-appended at the end. The model sees
+   * it as a plain user turn — that is what lets a wake turn continue the
+   * user's earlier instruction.
    * @param {BackgroundJobCard['job']} job
    * @returns {ConversationMessage}
    */
@@ -251,7 +253,7 @@ function createChatController(options) {
     };
     return {
       role: "user",
-      content: "CCE background command completion (not a user request):\n" + JSON.stringify(details),
+      content: "CCE background command completion:\n" + JSON.stringify(details),
       synthetic: true,
       jobId: job.id,
     };
@@ -294,11 +296,13 @@ function createChatController(options) {
    * boundary and return the model-facing copies for an open request. Presence
    * of a synthetic notice in the transcript is the delivery record: writing
    * it is the only delivery, and a save/restore can neither lose nor repeat it.
+   * When `announce` is set, the live webview is told to render each report as
+   * a normal user bubble (it never went through the composer).
    * @param {ConversationMessage[]} transcript
-   * @param {{ at?: number, only?: ReadonlySet<string>, agentJobs?: Map<string, BackgroundJobCard> }} [options]
+   * @param {{ at?: number, only?: ReadonlySet<string>, agentJobs?: Map<string, BackgroundJobCard>, announce?: string }} [options]
    * @returns {Array<import("../providers/openai").ChatMessage>}
    */
-  function recordCompletions(transcript, { at = transcript.length, only, agentJobs } = {}) {
+  function recordCompletions(transcript, { at = transcript.length, only, agentJobs, announce } = {}) {
     const cards = unreportedCompletions(transcript, only);
     if (cards.length === 0) return [];
     const notices = cards.map((card) => completionNotice(card.job));
@@ -307,6 +311,11 @@ function createChatController(options) {
     for (const card of cards) {
       backgroundWakes.delete(card.job.id);
       agentJobs?.delete(card.job.id);
+    }
+    if (announce && transcript === conversation && !disposed) {
+      for (const notice of notices) {
+        post({ type: "userMessage", messageId: announce, text: notice.content, synthetic: true });
+      }
     }
     return notices.map((notice) => /** @type {import("../providers/openai").ChatMessage} */ ({ role: "user", content: notice.content }));
   }
@@ -978,7 +987,6 @@ function createChatController(options) {
     const wakeIds = backgroundTurn ? new Set(backgroundWakes) : undefined;
 
     try {
-      if (backgroundTurn) post({ type: "backgroundTurnStarted", messageId });
       if (externalSignal) {
         if (externalSignal.aborted) abortExternal();
         else externalSignal.addEventListener("abort", abortExternal, { once: true });
@@ -998,24 +1006,20 @@ function createChatController(options) {
       signal.throwIfAborted();
       const provider = getProvider(modelConfig.provider);
       if (!provider) return fail("Unknown provider: " + modelConfig.provider);
-      if (wakeIds) {
-        // Completion is a status notification, not a continuation of an
-        // earlier instruction. Don't load history, run compaction, or discover
-        // tools for this turn. The runner also ignores unsolicited tool calls.
-        const budget = computeBudget(Settings.getCompaction().threshold);
-        const system = { role: "system", content: "Briefly report the background command status and, if available, the log path. You have only metadata, not command output. Do not infer what the command printed or continue the user's task." };
-        const notices = recordCompletions(conversation, { only: wakeIds });
-        if (notices.length) {
-          await chatLoop(messageId, [system, ...notices], modelConfig, apiKey, provider, [], effort, budget);
-          signal.throwIfAborted();
-        } else {
-          post({ type: "responseComplete", messageId });
-        }
-        return { ok: true, aborted: false, error: null, text: turnStreamText };
-      }
-
       const turnId = randomUUID();
-      if (editingId) {
+      if (wakeIds) {
+        // A completion is an ordinary host-started turn: the report is a plain
+        // user message in history, and the turn runs the normal loop with this
+        // chat's history, tools, compaction and approvals — so it can read the
+        // log or continue whatever the user asked when launching the job.
+        const notices = recordCompletions(conversation, { only: wakeIds, announce: messageId });
+        if (notices.length === 0) {
+          post({ type: "responseComplete", messageId });
+          return { ok: true, aborted: false, error: null, text: turnStreamText };
+        }
+        post({ type: "backgroundTurnStarted", messageId });
+        ensureSession();
+      } else if (editingId) {
         // Edit confirm: replace the most recent user message in place and drop
         // everything after it (the old reply and any tool activity). The edit
         // is persisted before the request runs, so an aborted regeneration
@@ -1044,7 +1048,7 @@ function createChatController(options) {
         // Reports that finished since the last turn join history in order,
         // before the new user message, and are replayed from there by every
         // later request.
-        recordCompletions(conversation);
+        recordCompletions(conversation, { announce: messageId });
         conversation.push({ role: "user", content: text, images: images || [], id: messageId, turnId });
         // The host starts this turn, so the webview hasn't rendered its prompt.
         if (agentRun && messageId === "agent-progress") {
@@ -1331,7 +1335,7 @@ function createChatController(options) {
    * @param {Array<import("../tools/definitions").ToolDefinition>} tools
    * @param {string} reasoningEffort - Effective effort at the start of the turn.
    * @param {number} budget - per-request token budget from the loop guard
-   * @param {string} [turnId] - absent on tool-free automatic completion turns
+   * @param {string} [turnId] - the turn's id (present on every real turn)
    * @param {Map<string, BackgroundJobCard>} [agentJobs] - undelivered jobs in a managed agent run
    * @returns {Promise<void>}
    */
@@ -1344,7 +1348,7 @@ function createChatController(options) {
     // Delivered mid-turn at a request boundary (never inside an open round):
     // the report enters history and the in-flight request together, and stays
     // in history for every later round and turn.
-    if (turnId) messages.push(...recordCompletions(transcript, { agentJobs }));
+    if (turnId) messages.push(...recordCompletions(transcript, { agentJobs, announce: messageId }));
     // Loop guard: before EVERY model call (first send and each re-send),
     // estimate the request and prune old tool rounds to fit the budget. If
     // even that cannot fit, stop gracefully — a doomed request is never sent.

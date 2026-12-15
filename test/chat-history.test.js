@@ -54,6 +54,7 @@ async function settle(rounds = 12) {
  * @param {typeof import("../src/tools/background-jobs").createBackgroundJobs} [options.createBackgroundJobs]
  * @param {"allow" | "deny"} [options.decision]
  * @param {number} [options.threshold] - compaction threshold (also the retention budget)
+ * @param {Array<any>} [options.toolDefinitions] - tool definitions offered to the model
  */
 function setup(options) {
   const sessions = [];
@@ -94,7 +95,7 @@ function setup(options) {
     },
     [file("src/config/log.js")]: { get: () => ({ appendLine() {} }) },
     [file("src/providers/registry.js")]: { getProvider: () => provider },
-    [file("src/tools/definitions.js")]: { getEnabledDefinitions: () => [] },
+    [file("src/tools/definitions.js")]: { getEnabledDefinitions: () => options.toolDefinitions || [] },
     [file("src/tools/executor.js")]: {
       executeToolCall: options.executeToolCall || (async () => options.toolResult || "tool output"),
     },
@@ -432,6 +433,7 @@ function backgroundFixture(chat, decision = "allow", threshold = 300000, read = 
   const state = setup({
     decision: /** @type {"allow"|"deny"} */ (decision),
     threshold,
+    toolDefinitions: [{ type: "function", function: { name: "read_file", description: "Read a file", parameters: {} } }],
     chat: (messages, n) => {
       requests.push(structuredClone(messages));
       return chat(n);
@@ -584,11 +586,23 @@ test("an idle chat wakes on completion without rewriting the launch result or in
   assert.equal(result.command, undefined);
   assert.equal(result.output_log_path, "/tmp/output.log");
   assert.equal(result.output_log_incomplete, false);
-  assert.deepEqual(f.requests[2].map((m) => m.role), ["system", "user"], "the automatic wake sees no conversation or tool output");
-  assert.equal(f.provider.toolSets[2], undefined);
+  // The wake turn is an ordinary turn: full history, the completion as a
+  // plain user message, and the normal tool set — it can read the log.
+  assert.deepEqual(f.requests[2].map((m) => m.role), ["system", "user", "assistant", "tool", "assistant", "user"]);
+  assert.equal(f.requests[2][1].content, "Run the tests");
+  assert.equal(f.requests[2][5].content, notice.content);
+  assert.ok(Array.isArray(f.provider.toolSets[2]) && f.provider.toolSets[2].length > 0, "the wake turn is offered tools");
   assert.equal(f.posted.filter((m) => m.type === "backgroundTurnStarted").length, 1);
+  const announced = f.posted.filter((m) => m.type === "userMessage" && m.synthetic);
+  assert.equal(announced.length, 1, "the notice is shown in the live pane as a user bubble");
+  assert.equal(announced[0].text, notice.content);
+  assert.match(announced[0].messageId, /^background-/);
   f.controller.handleMessage({ type: "requestState" });
-  assert.equal(f.posted.filter((m) => m.type === "historyRestored").at(-1).messages.filter((m) => m.role === "user").length, 1);
+  const restored = f.posted.filter((m) => m.type === "historyRestored").at(-1).messages;
+  assert.deepEqual(restored.filter((m) => m.role === "user").map((m) => [m.content, m.synthetic === true]), [
+    ["Run the tests", false],
+    [notice.content, true],
+  ]);
   assert.ok(!f.sessions[0].messages.some((m) => m.role === "background_completion"));
   const history = f.posted.filter((m) => m.type === "historyRestored").at(-1).messages;
   const [card] = history.filter((m) => m.role === "background_job");
@@ -685,23 +699,23 @@ test("reset on session change or disposal discards a queued wake and removes job
   }
 });
 
-test("automatic completion turns ignore unsolicited tools, including agent and MCP calls", async () => {
-  const f = backgroundFixture((n) => n === 0 ? launch() : n === 2 ? {
-    text: "The job exited.",
-    toolCalls: ["read_file", "run_command", "agent", "mcp__server__action"].flatMap((name) => toolCall(name, name).toolCalls),
-  } : { text: "Started" });
+test("a completion wake turn is an ordinary turn: it can call tools and its reply becomes history", async () => {
+  const f = backgroundFixture((n) => n === 0 ? launch() : n === 2 ? toolCall("r1", "read_file")
+    : n === 3 ? { text: "The log shows test output." } : { text: "Started" });
   f.send();
   await settle();
   f.finish();
   await settle();
-  assert.equal(f.requests.length, 3);
-  assert.equal(f.provider.toolSets[2], undefined);
-  assert.deepEqual(f.executed, ["run_command"]);
-  assert.ok(!f.posted.some((m) => m.type === "toolCall" && m.toolId === "agent"));
+  assert.equal(f.requests.length, 4);
+  assert.ok(Array.isArray(f.provider.toolSets[2]) && f.provider.toolSets[2].length > 0, "tools are offered");
+  assert.deepEqual(f.executed, ["run_command", "read_file"], "the wake turn can read the log");
+  assert.equal(f.requests[3].find((m) => m.role === "tool" && m.tool_call_id === "r1").content, "read result");
   f.controller.handleMessage({ type: "sendMessage", messageId: "next", text: "How did it go?" });
   await settle();
-  assert.equal(completionMessages(f.requests[3]).length, 1);
-  assert.ok(!f.requests[3].some((m) => m.content === "The job exited."), "the status reply is display-only");
+  assert.equal(completionMessages(f.requests[4]).length, 1);
+  const replayed = f.requests[4].filter((m) => m.role === "assistant" && typeof m.content === "string").map((m) => m.content);
+  assert.deepEqual(replayed, ["Started", "The log shows test output."], "the wake reply is replayed as history");
+  assert.equal(f.sessions[0].messages.filter((m) => m.role === "background_followup").length, 0);
 });
 
 test("a webview send racing an automatic wake is rejected by submission ID", async () => {
@@ -789,7 +803,7 @@ test("a completion notice is written once and stays in place across later turns"
   f.finish();
   await settle();
   assert.equal(f.requests.length, 3);
-  assert.equal(completionMessages(f.requests[2]).length, 1, "the wake turn reports the completion");
+  assert.equal(completionMessages(f.requests[2]).length, 1, "the wake turn is the first request carrying the report");
 
   f.controller.handleMessage({ type: "sendMessage", messageId: "follow-up-1", text: "follow-up one" });
   await settle();
@@ -805,7 +819,8 @@ test("a completion notice is written once and stays in place across later turns"
   assert.ok(reportAt < contents.indexOf("follow-up two"));
   assert.ok(!f.requests[3].some((m) => m.content === "follow-up two"), "the report is not duplicated");
   assert.equal(f.sessions[0].messages.filter((m) => m.synthetic === true).length, 1);
-  assert.equal(f.sessions[0].messages.filter((m) => m.role === "background_followup").length, 1);
+  assert.equal(f.sessions[0].messages.filter((m) => m.role === "background_followup").length, 0,
+    "the wake reply is ordinary assistant history now");
 });
 
 test("a completion notice is not repeated across the tool rounds of one turn", async () => {
