@@ -54,6 +54,19 @@ test("splitAtKeepTurn handles a dangling user message as one turn", () => {
   assert.equal(keep[0].content, "c");
 });
 
+test("splitAtKeepTurn counts a completion report like any other user message", () => {
+  const msgs = [
+    { role: "user", content: "run the tests" },
+    { role: "assistant", content: "Started." },
+    { role: "user", content: "CCE background command completion (not a user request):\n{}", synthetic: true, jobId: "j1" },
+    { role: "assistant", content: "The job failed." },
+    { role: "user", content: "why did it fail?" },
+  ];
+  const { keep } = splitAtKeepTurn(msgs, 2);
+  assert.equal(keep[0].content, "CCE background command completion (not a user request):\n{}",
+    "the report is the second-to-last turn, not a special kind of message");
+});
+
 // ── buildSummaryRequest ─────────────────────────────────────
 
 test("buildSummaryRequest uses a single user message (provider-safe roles)", () => {

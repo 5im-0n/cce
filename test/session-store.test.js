@@ -130,6 +130,16 @@ test("titleFromConversation uses the first user message, collapsed and clipped",
   assert.equal(titleFromConversation([{ role: "user", content: 42 }]), "Chat");
 });
 
+test("titleFromConversation never takes an app-written completion report as the title", () => {
+  const msgs = [
+    { role: "user", content: "CCE background command completion (not a user request):\n{}", synthetic: true, jobId: "j1" },
+    { role: "assistant", content: "The job finished." },
+    { role: "user", content: "what failed?" },
+  ];
+  assert.equal(titleFromConversation(msgs), "what failed?");
+  assert.equal(titleFromConversation([msgs[0]]), "Chat");
+});
+
 test("withoutEmptySessions drops placeholders without messages", () => {
   const sessions = [
     { id: "a", messages: [{ role: "user" }] },

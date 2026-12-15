@@ -13,7 +13,7 @@ const { createBackgroundJobs } = require("../tools/background-jobs");
 const { describeShellBrief } = require("../tools/shellInfo");
 const { fetchMcpTools, callMcpTool } = require("../mcp/client");
 const { planCompaction } = require("../context/compact");
-const { formatTokenCount, estimateTextTokens, estimateMessageTokens, estimateMessages } = require("../context/estimate");
+const { formatTokenCount, estimateTextTokens, estimateMessageTokens } = require("../context/estimate");
 const { computeBudget, pruneRounds, truncateToolResult, countToolCalls } = require("../context/guard");
 const {
   normalizeRounds,
@@ -223,38 +223,20 @@ function createChatController(options) {
     });
   }
 
-  /**
-   * Select recent completion metadata from the cards, not stored prompt text.
-   * The request is transient and can omit reports without losing them in history.
-   * @param {number} tokensAvailable
-   * @param {ReadonlySet<string>} [only]
-   */
-  function completionNotices(tokensAvailable, only) {
-    let remaining = Math.min(tokensAvailable, 2048);
-    /** @type {Array<{ id: string, message: import("../providers/openai").ChatMessage }>} */
-    const notices = [];
-    for (let group = conversation.length; group >= 0 && remaining > 0; group--) {
-      const cards = group === conversation.length ? pendingJobCards : conversation[group].backgroundJobCards || [];
-      for (let i = cards.length - 1; i >= 0; i--) {
-        const job = cards[i].job;
-        if (jobIsActive(job) || (only && !only.has(job.id))) continue;
-        const message = completionMessage(job);
-        const cost = estimateMessageTokens(message);
-        if (cost > remaining) continue;
-        remaining -= cost;
-        notices.push({ id: job.id, message });
-      }
-    }
-    return notices.reverse();
-  }
-
   /** @param {BackgroundJobCard['job']} job */
   function jobIsActive(job) {
     return job.status === "running" || job.status === "stopping";
   }
 
-  /** @param {BackgroundJobCard['job']} job @returns {import("../providers/openai").ChatMessage} */
-  function completionMessage(job) {
+  /**
+   * A completion report is an ordinary transcript user message (it carries a
+   * `synthetic` marker for the host, never sent to the model) written once at
+   * its point in history. Later turns replay it in place like any other user
+   * message; it is never re-derived or re-appended at the end.
+   * @param {BackgroundJobCard['job']} job
+   * @returns {ConversationMessage}
+   */
+  function completionNotice(job) {
     const details = {
       job_id: job.id,
       status: job.status,
@@ -267,7 +249,66 @@ function createChatController(options) {
         ? `${job.logIncomplete || job.status === "interrupted" ? "Partial stdout and stderr" : "Full stdout and stderr"} saved to the temporary log (24 hours after completion).`
         : "Output log unavailable.",
     };
-    return { role: "user", content: "CCE background command completion (not a user request):\n" + JSON.stringify(details) };
+    return {
+      role: "user",
+      content: "CCE background command completion (not a user request):\n" + JSON.stringify(details),
+      synthetic: true,
+      jobId: job.id,
+    };
+  }
+
+  /** @param {ConversationMessage | undefined | null} message */
+  function isCompletionNotice(message) {
+    return Boolean(message && message.role === "user" && message.synthetic === true && typeof message.jobId === "string");
+  }
+
+  /**
+   * Completed job cards in `transcript` whose report has not been written yet,
+   * in card order.
+   * @param {ConversationMessage[]} transcript
+   * @param {ReadonlySet<string>} [only]
+   * @returns {BackgroundJobCard[]}
+   */
+  function unreportedCompletions(transcript, only) {
+    /** @type {Set<string>} */
+    const delivered = new Set();
+    for (const message of transcript) {
+      if (isCompletionNotice(message)) delivered.add(/** @type {string} */ (message.jobId));
+    }
+    /** @type {BackgroundJobCard[]} */
+    const cards = [];
+    for (const message of transcript) {
+      for (const card of message.backgroundJobCards || []) {
+        const job = card?.job;
+        if (!job?.id || jobIsActive(job) || delivered.has(job.id)) continue;
+        if (only && !only.has(job.id)) continue;
+        delivered.add(job.id);
+        cards.push(card);
+      }
+    }
+    return cards;
+  }
+
+  /**
+   * Write pending completion reports into `transcript` at a request or turn
+   * boundary and return the model-facing copies for an open request. Presence
+   * of a synthetic notice in the transcript is the delivery record: writing
+   * it is the only delivery, and a save/restore can neither lose nor repeat it.
+   * @param {ConversationMessage[]} transcript
+   * @param {{ at?: number, only?: ReadonlySet<string>, agentJobs?: Map<string, BackgroundJobCard> }} [options]
+   * @returns {Array<import("../providers/openai").ChatMessage>}
+   */
+  function recordCompletions(transcript, { at = transcript.length, only, agentJobs } = {}) {
+    const cards = unreportedCompletions(transcript, only);
+    if (cards.length === 0) return [];
+    const notices = cards.map((card) => completionNotice(card.job));
+    transcript.splice(at, 0, ...notices);
+    jobCardsDirty = true;
+    for (const card of cards) {
+      backgroundWakes.delete(card.job.id);
+      agentJobs?.delete(card.job.id);
+    }
+    return notices.map((notice) => /** @type {import("../providers/openai").ChatMessage} */ ({ role: "user", content: notice.content }));
   }
 
   /**
@@ -296,7 +337,7 @@ function createChatController(options) {
   /** @param {ConversationMessage[]} kept */
   function discardEditedJobs(kept) {
     const keptCards = new Set(kept.flatMap((message) => message.backgroundJobCards || []));
-    const keptTurns = new Set(kept.filter((message) => message.role === "user").map((message) => message.turnId));
+    const keptTurns = new Set(kept.filter((message) => message.role === "user" && !message.synthetic).map((message) => message.turnId));
     const registered = new Set(backgroundJobs.list().map((job) => job.id));
     for (const message of conversation) {
       for (const card of message.backgroundJobCards || []) {
@@ -573,7 +614,7 @@ function createChatController(options) {
    */
   function ensureMessageIds() {
     conversation.forEach((m, i) => {
-      if (m.role === "user" && !m.id) {
+      if (m.role === "user" && !m.synthetic && !m.id) {
         m.id = "msg-" + Date.now() + "-" + i;
       }
     });
@@ -963,9 +1004,9 @@ function createChatController(options) {
         // tools for this turn. The runner also ignores unsolicited tool calls.
         const budget = computeBudget(Settings.getCompaction().threshold);
         const system = { role: "system", content: "Briefly report the background command status and, if available, the log path. You have only metadata, not command output. Do not infer what the command printed or continue the user's task." };
-        const notices = completionNotices(budget > 0 ? budget - estimateMessageTokens(system) : Infinity, wakeIds);
+        const notices = recordCompletions(conversation, { only: wakeIds });
         if (notices.length) {
-          await chatLoop(messageId, [system, ...notices.map(({ message }) => message)], modelConfig, apiKey, provider, [], effort, budget);
+          await chatLoop(messageId, [system, ...notices], modelConfig, apiKey, provider, [], effort, budget);
           signal.throwIfAborted();
         } else {
           post({ type: "responseComplete", messageId });
@@ -985,6 +1026,8 @@ function createChatController(options) {
         approvals.rejectAll("Message edited");
         discardEditedJobs(result.conversation);
         conversation = result.conversation;
+        // A report written since the kept prefix belongs before the new message.
+        recordCompletions(conversation, { at: conversation.length - 1 });
         conversation[conversation.length - 1].turnId = turnId;
         // Editing truncates the conversation; the summary must not reach past
         // the new end. (The summary may now describe messages that were edited
@@ -998,6 +1041,10 @@ function createChatController(options) {
         if (conversation === edited) postHistory();
         signal.throwIfAborted();
       } else {
+        // Reports that finished since the last turn join history in order,
+        // before the new user message, and are replayed from there by every
+        // later request.
+        recordCompletions(conversation);
         conversation.push({ role: "user", content: text, images: images || [], id: messageId, turnId });
         // The host starts this turn, so the webview hasn't rendered its prompt.
         if (agentRun && messageId === "agent-progress") {
@@ -1294,15 +1341,10 @@ function createChatController(options) {
     // Cancellation must unwind to an aborted TurnOutcome, never a normal return.
     signal?.throwIfAborted();
 
-    const agentCompletions = [];
-    for (const [id, { job }] of agentJobs || []) {
-      if (!jobIsActive(job)) {
-        agentCompletions.push(id);
-        messages.push(completionMessage(job));
-      }
-    }
-    // Managed completions are required inputs, not optional notices. Count
-    // them in the normal budget guard, or report a budget stop to the parent.
+    // Delivered mid-turn at a request boundary (never inside an open round):
+    // the report enters history and the in-flight request together, and stays
+    // in history for every later round and turn.
+    if (turnId) messages.push(...recordCompletions(transcript, { agentJobs }));
     // Loop guard: before EVERY model call (first send and each re-send),
     // estimate the request and prune old tool rounds to fit the budget. If
     // even that cannot fit, stop gracefully — a doomed request is never sent.
@@ -1339,15 +1381,6 @@ function createChatController(options) {
         return;
       }
     }
-    // Optional reports use only the space left after guarding the real request.
-    // They never cause tool-round pruning or enter persisted model history.
-    const hasReports = pendingJobCards.length > 0 || conversation.some((message) => message.backgroundJobCards?.length);
-    const notices = turnId && !agentJobs && hasReports ? completionNotices(budget > 0 ? budget - estimateMessages(messages) : Infinity) : [];
-    const requestMessages = notices.length ? messages.slice() : messages;
-    if (notices.length) {
-      // Add reports only at request boundaries, never between a call and its result.
-      requestMessages.push(...notices.map(({ message }) => message));
-    }
     let requestTools = tools;
     if (hooks.getAgentCapacity && tools.some((tool) => tool.function.name === "agent")) {
       const currentAgentTool = getEnabledDefinitions({ ...Settings.getToolSettings(), agent: true }, hooks.getAgentCapacity())
@@ -1358,7 +1391,7 @@ function createChatController(options) {
     }
     signal?.throwIfAborted();
     const result = await provider.chat(
-      requestMessages, modelConfig.modelId, modelConfig.endpoint, apiKey,
+      messages, modelConfig.modelId, modelConfig.endpoint, apiKey,
       (chunk) => {
         if (transcript !== conversation) return;
         turnStreamText += chunk;
@@ -1374,12 +1407,6 @@ function createChatController(options) {
     );
 
     signal?.throwIfAborted();
-    // An active turn that received a report already handled its wake.
-    for (const { id } of notices) backgroundWakes.delete(id);
-    for (const id of agentCompletions) {
-      agentJobs?.delete(id);
-      backgroundWakes.delete(id);
-    }
     if (turnId && result.toolCalls && result.toolCalls.length > 0) {
       // The round is recorded in BOTH arrays: `messages` is this turn's
       // request (re-sent on the next round), `conversation` is the transcript

@@ -27,6 +27,8 @@
  * @property {string | Array<ContentPart> | null | undefined} [content]
  * @property {string} [id] - stable id on user messages, used by the edit feature
  * @property {string} [turnId] - unique revision of a user turn, replaced when it is edited
+ * @property {boolean} [synthetic] - app-written user-role message (background command completion report), not a human turn
+ * @property {string} [jobId] - background job a synthetic completion report belongs to
  * @property {Array<{ id: string, name: string, dataUrl: string, size: number, warning: boolean }>} [images]
  * @property {Array<{ id: string, type?: string, function: { name: string, arguments: string } }>} [tool_calls] - tool-call payload on assistant messages
  * @property {string} [tool_call_id] - which tool call a tool result answers

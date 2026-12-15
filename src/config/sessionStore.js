@@ -106,7 +106,7 @@ function newSessionId() {
  * @returns {string}
  */
 function titleFromConversation(conversation) {
-  const firstUser = (conversation || []).find((m) => m && m.role === "user");
+  const firstUser = (conversation || []).find((m) => m && m.role === "user" && m.synthetic !== true);
   const text = firstUser && typeof firstUser.content === "string" ? firstUser.content : "";
   const title = text.slice(0, 50).replace(/\n/g, " ").trim();
   return title || "Chat";

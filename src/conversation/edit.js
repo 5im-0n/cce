@@ -22,7 +22,7 @@
  */
 function lastUserMessageIndex(messages) {
   for (let i = messages.length - 1; i >= 0; i--) {
-    if (messages[i].role === "user") return i;
+    if (messages[i].role === "user" && messages[i].synthetic !== true) return i;
   }
   return -1;
 }

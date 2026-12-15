@@ -765,7 +765,7 @@ test("editing a user turn stops only its jobs and suppresses their completions",
   assert.match(completionMessages(f.requests.at(-1))[0].content, /job-1/);
 });
 
-test("an optional completion report cannot push a manual turn over budget", async () => {
+test("a completion report is ordinary history for the budget guard", async () => {
   const f = backgroundFixture((n) => n === 0 ? launch() : { text: "Done" }, "allow", 4260);
   f.send();
   await settle();
@@ -773,10 +773,74 @@ test("an optional completion report cannot push a manual turn over budget", asyn
   f.finish();
   f.controller.handleMessage({ type: "sendMessage", messageId: "next", text: "x".repeat(380) });
   await settle();
+  // The report is a normal user message now: the guard sees it and refuses to
+  // send a doomed oversized request instead of silently dropping it.
+  assert.equal(f.requests.length, 2);
+  assert.ok(f.posted.some((m) => m.type === "contextStopped"));
+  const stored = f.sessions[0].messages;
+  assert.equal(stored.filter((m) => m.synthetic === true).length, 1);
+  assert.equal(stored.find((m) => m.role === "background_job_cards").backgroundJobCards[0].job.exitCode, 1);
+});
+
+test("a completion notice is written once and stays in place across later turns", async () => {
+  const f = backgroundFixture((n) => n === 0 ? launch() : n === 1 ? { text: "Started" } : { text: "Answer " + n });
+  f.send();
+  await settle();
+  f.finish();
+  await settle();
   assert.equal(f.requests.length, 3);
-  assert.equal(completionMessages(f.requests[2]).length, 0);
-  assert.ok(!f.posted.some((m) => m.type === "contextStopped"));
-  assert.equal(f.sessions[0].messages.find((m) => m.role === "background_job_cards").backgroundJobCards[0].job.exitCode, 1);
+  assert.equal(completionMessages(f.requests[2]).length, 1, "the wake turn reports the completion");
+
+  f.controller.handleMessage({ type: "sendMessage", messageId: "follow-up-1", text: "follow-up one" });
+  await settle();
+  f.controller.handleMessage({ type: "sendMessage", messageId: "follow-up-2", text: "follow-up two" });
+  await settle();
+
+  const latest = f.requests.at(-1);
+  assert.equal(completionMessages(latest).length, 1, "later turns replay the report as history, never re-append it");
+  const contents = latest.map((m) => m.content);
+  const reportAt = contents.findIndex((c) => typeof c === "string" && c.startsWith("CCE background command completion"));
+  assert.ok(reportAt > 0, "the report keeps its point in history");
+  assert.ok(reportAt < contents.indexOf("follow-up one"), "the report precedes everything said after it");
+  assert.ok(reportAt < contents.indexOf("follow-up two"));
+  assert.ok(!f.requests[3].some((m) => m.content === "follow-up two"), "the report is not duplicated");
+  assert.equal(f.sessions[0].messages.filter((m) => m.synthetic === true).length, 1);
+  assert.equal(f.sessions[0].messages.filter((m) => m.role === "background_followup").length, 1);
+});
+
+test("a completion notice is not repeated across the tool rounds of one turn", async () => {
+  let f;
+  f = backgroundFixture((n) => n === 0 ? launch() : n === 1 ? (f.finish(), toolCall("r1", "read_file")) : n === 2 ? toolCall("r2", "read_file") : { text: "Done" });
+  f.send();
+  await settle();
+  assert.equal(f.requests.length, 4);
+  assert.equal(completionMessages(f.requests[2]).length, 1, "delivered at the first request boundary after the completion");
+  assert.equal(completionMessages(f.requests[3]).length, 1, "the next round carries it from history, not as a second copy");
+  const third = f.requests[3];
+  const reportAt = third.findIndex((m) => typeof m.content === "string" && m.content.startsWith("CCE background command completion"));
+  assert.equal(third[reportAt - 1].role, "tool", "the report follows the tool result that preceded it");
+  assert.equal(third[reportAt + 1].role, "assistant", "and precedes the next round, never splitting a call from its result");
+  assert.equal(f.sessions[0].messages.filter((m) => m.synthetic === true).length, 1);
+});
+
+test("reopening a session after a reported completion does not issue the notice again", async () => {
+  const f = backgroundFixture((n) => n === 0 ? launch() : { text: "Done" });
+  f.send();
+  await settle();
+  f.finish();
+  await settle();
+  assert.equal(f.requests.length, 3);
+  const sessionId = f.sessions[0].id;
+  f.controller.handleMessage({ type: "newSession" });
+  await settle();
+  f.controller.handleMessage({ type: "switchSession", sessionId });
+  await settle();
+  assert.equal(f.requests.length, 3, "reopening does not resume work by itself");
+  f.controller.handleMessage({ type: "sendMessage", messageId: "next", text: "How did it go?" });
+  await settle();
+  assert.equal(completionMessages(f.requests[3]).length, 1);
+  assert.equal(f.posted.filter((m) => m.type === "backgroundTurnStarted").length, 1);
+  assert.equal(f.sessions[0].messages.filter((m) => m.synthetic === true).length, 1);
 });
 
 test("a denied background command creates neither a job nor a completion follow-up", async () => {

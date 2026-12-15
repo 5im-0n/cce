@@ -32,6 +32,27 @@ test("lastUserMessageIndex returns -1 for an empty or assistant-only conversatio
   assert.equal(lastUserMessageIndex([{ role: "assistant", content: "x" }]), -1);
 });
 
+test("lastUserMessageIndex skips synthetic completion reports", () => {
+  const msgs = [
+    ...convo(),
+    { role: "user", content: "CCE background command completion", synthetic: true, jobId: "j1" },
+    { role: "assistant", content: "the job finished" },
+  ];
+  assert.equal(lastUserMessageIndex(msgs), 2, "the last human message stays editable");
+  assert.equal(editableMessageId(msgs), "u2");
+});
+
+test("applyEdit never targets a synthetic completion report", () => {
+  const msgs = [
+    { role: "user", content: "a", id: "u1" },
+    { role: "assistant", content: "A" },
+    { role: "user", content: "CCE background command completion", synthetic: true, jobId: "j1" },
+  ];
+  const result = applyEdit(msgs, "j1", "x");
+  assert.equal(result.ok, false, "a synthetic message has no editable id");
+  assert.equal(applyEdit(msgs, "u1", "edited").ok, true);
+});
+
 // ── editableMessageId ───────────────────────────────────────
 
 test("editableMessageId returns the id of the most recent user message", () => {

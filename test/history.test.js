@@ -235,6 +235,15 @@ test("toDisplayTranscript keeps user/assistant text and notice markers only", ()
   ]);
 });
 
+test("toDisplayTranscript filters app-written completion reports out of user bubbles", () => {
+  const history = toDisplayTranscript([
+    { role: "user", content: "run the tests", id: "m1", images: [] },
+    { role: "user", content: "CCE background command completion (not a user request):\n{}", synthetic: true, jobId: "j1" },
+    { role: "assistant", content: "Tests are failing." },
+  ]);
+  assert.deepEqual(history.map((m) => m.content), ["run the tests", "Tests are failing."]);
+});
+
 // ── trimRounds ─────────────────────────────────────────────
 
 test("trimRounds is a no-op under the budget", () => {
