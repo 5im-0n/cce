@@ -28,6 +28,7 @@ function element(tag = "div", dataUi = "") {
     dispatch(name, event = {}) { handlers.get(name)?.(event); },
     click() { if (!this.disabled) this.dispatch("click", { target: this }); },
     focus() {},
+    scrollIntoView(options) { this.scrolledIntoView = options || true; },
     setAttribute(name, value) { this[name] = value; },
     appendChild(child) { return this.insertBefore(child, null); },
     insertBefore(child, next) {
@@ -185,6 +186,97 @@ test("stopping a job is separate from cancelling an assistant-only follow-up", (
   assert.equal(pane.messages.querySelector(".message.user"), null);
   assert.equal(pane.composer.title, "Send");
   assert.equal(stop.hidden, false);
+});
+
+test("a running-jobs indicator appears by the attach button and lists only active jobs", () => {
+  const pane = setup()();
+  const jobsBtn = pane.ui("jobsBtn");
+  const jobsMenu = pane.ui("jobsMenu");
+  const jobsCount = pane.ui("jobsCount");
+  assert.equal(jobsBtn.hidden, true);
+  assert.equal(jobsMenu.hidden, true);
+
+  snapshot(pane,
+    { id: "run", command: "npm test", status: "running", elapsedSeconds: 1.2, timeoutSeconds: 0 },
+    { id: "stop", command: "node watch.cjs", status: "stopping", elapsedSeconds: 3.4 },
+    { id: "done", command: "echo done", status: "exited", exitCode: 0 });
+  assert.equal(jobsBtn.hidden, false);
+  assert.equal(jobsCount.hidden, false);
+  assert.equal(jobsCount.textContent, "2");
+  assert.equal(jobsBtn.title, "2 background jobs running");
+  assert.equal(jobsBtn["aria-label"], "2 background jobs running");
+
+  jobsBtn.click();
+  assert.equal(jobsMenu.hidden, false);
+  assert.equal(jobsBtn["aria-expanded"], "true");
+  const items = jobsMenu.children;
+  assert.equal(items.length, 2);
+  assert.equal(items[0].children[0].textContent, "npm test");
+  assert.equal(items[0].children[1].textContent, "Running");
+  assert.equal(items[1].children[0].textContent, "node watch.cjs");
+  assert.equal(items[1].children[1].textContent, "Stopping");
+  assert.equal(items[0].disabled, true, "a job without a rendered bubble cannot jump");
+
+  jobsBtn.click();
+  assert.equal(jobsMenu.hidden, true);
+  assert.equal(jobsBtn["aria-expanded"], "false");
+
+  snapshot(pane, { id: "done", command: "echo done", status: "exited", exitCode: 0 });
+  assert.equal(jobsBtn.hidden, true);
+  assert.equal(jobsCount.hidden, true);
+  assert.equal(jobsMenu.hidden, true);
+});
+
+test("selecting a running job opens and jumps to its bubble where it can be stopped", () => {
+  const pane = setup()();
+  const jobsBtn = pane.ui("jobsBtn");
+  const jobsMenu = pane.ui("jobsMenu");
+  const job = { id: "j", command: "npm test", status: "running", elapsedSeconds: 2, timeoutSeconds: 0,
+    stdoutTail: "running tests", logPath: "/tmp/output.log" };
+  snapshot(pane, job);
+  const box = launchBox(pane, "j");
+  assert.equal(box.open, false);
+  jobsBtn.click();
+  const [item] = jobsMenu.children;
+  assert.equal(item.disabled, false);
+  assert.equal(item.children[0].textContent, "npm test");
+  item.click();
+  assert.equal(jobsMenu.hidden, true);
+  assert.equal(box.open, true);
+  assert.equal(box.classList.contains("background-jump"), true);
+  assert.equal(box.scrolledIntoView.block, "center");
+  box.dispatch("animationend");
+  assert.equal(box.classList.contains("background-jump"), false);
+  assert.equal(box.querySelector(".background-job-label").textContent, "Running");
+  assert.equal(box.querySelector("pre").textContent, "running tests");
+  box.querySelector("button").click();
+  assert.deepEqual(pane.sent, [{ type: "stopBackgroundJob", jobId: "j" }]);
+  assert.equal(pane.composer.title, "Send");
+});
+
+test("the jobs list updates while open, closes on session switch and resets with the transcript", () => {
+  const pane = setup()();
+  const jobsBtn = pane.ui("jobsBtn");
+  const jobsMenu = pane.ui("jobsMenu");
+  const one = { id: "one", command: "first", status: "running" };
+  snapshot(pane, one);
+  jobsBtn.click();
+  assert.equal(jobsMenu.children.length, 1);
+  snapshot(pane, one, { id: "two", command: "second", status: "running" });
+  assert.equal(jobsMenu.hidden, false);
+  assert.equal(jobsMenu.children.length, 2);
+  assert.equal(pane.ui("jobsCount").textContent, "2");
+
+  pane.receive({ type: "sessionSwitched", sessionId: "other" });
+  assert.equal(jobsMenu.hidden, true);
+  jobsBtn.click();
+  assert.equal(jobsMenu.hidden, false);
+
+  snapshot(pane, { id: "one", command: "first", status: "running", stdoutTail: "live" });
+  pane.receive({ type: "clearChat" });
+  assert.equal(jobsMenu.hidden, true);
+  assert.equal(pane.ui("jobsBtn").hidden, true);
+  assert.equal(pane.ui("jobsCount").hidden, true);
 });
 
 test("an interim agent reply leaves Stop available while it waits for a job", () => {
