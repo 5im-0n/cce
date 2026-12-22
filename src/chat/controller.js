@@ -27,7 +27,7 @@ const {
 } = require("../context/history");
 const { applyEdit, lastUserMessageIndex } = require("../conversation/edit");
 const { createApprovalGate } = require("./approvals");
-const { isAbortError } = require("./abort");
+const { isAbortError, withAbort } = require("./abort");
 const { handleCopyText: copyText } = require("./clipboard");
 const { resolveModelId, getModelReasoning, resolveEffort } = require("./model-choice");
 
@@ -1064,13 +1064,17 @@ function createChatController(options) {
       if (agentRun) toolSettings.agent = false;
       let tools = getEnabledDefinitions(toolSettings, hooks.getAgentCapacity ? hooks.getAgentCapacity() : undefined);
 
-      // Fetch MCP tools (both HTTP and stdio)
+      // Fetch MCP tools (both HTTP and stdio). The signal cancels in-flight
+      // discovery; the race keeps a non-abort-aware discovery from wedging
+      // Stop until its own timeout.
       try {
-        const mcpTools = await fetchMcpTools((server, message) => {
+        const mcpTools = await withAbort(fetchMcpTools((server, message) => {
           log.appendLine(`MCP fetch FAILED [${server.id}]: ${message}`);
-        });
+        }, signal), signal);
         tools = tools.concat(mcpTools);
-      } catch {
+      } catch (e) {
+        // Cancellation must unwind the turn, never look like a discovery failure.
+        if (signal.aborted) throw e;
         log.appendLine("MCP discovery failed before listing servers.");
       }
       signal.throwIfAborted();
@@ -1156,14 +1160,15 @@ function createChatController(options) {
           );
           let proceed = true;
           if (compaction.mode === "ask" && !agentRun) {
-            const choice = await vscode.window.showWarningMessage(
+            // Stop must not wait for the user to answer the prompt.
+            const choice = await withAbort(vscode.window.showWarningMessage(
               "Conversation is ~" + formatTokenCount(plan.estimate) +
               " tokens — over your " + formatTokenCount(compaction.threshold) +
               " compaction threshold. Compact older messages into a summary?",
               { modal: false },
               "Compact",
               "Send anyway"
-            );
+            ), signal);
             signal.throwIfAborted();
             proceed = choice === "Compact";
           } else if (compaction.mode === "ask") {
@@ -1478,7 +1483,9 @@ function createChatController(options) {
               const parts = tc.function.name.split("__");
               const serverId = parts[1];
               const toolName = parts.slice(2).join("__");
-              toolResult = await callMcpTool(serverId, toolName, toolArgs);
+              // The signal lets Stop interrupt an in-flight MCP call instead of
+              // waiting out the server's own timeout.
+              toolResult = await callMcpTool(serverId, toolName, toolArgs, signal);
             } else if (tc.function.name === "agent") {
               // The manager reserves available slots atomically before creating
               // visible child chats, and reports each child's outcome back.

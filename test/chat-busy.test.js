@@ -516,3 +516,48 @@ test("an ordinary chat does not report a self-stop", () => {
 
   assert.equal(selfStops(), 0, "only agent tabs own a run to cancel");
 });
+
+test("Stop during MCP discovery unwinds the turn without waiting for discovery", async (t) => {
+  // A discovery that ignores the signal entirely: Stop must still settle at once.
+  const discovery = deferred();
+  /** @type {AbortSignal | undefined} */
+  let seenSignal;
+  let providerCalls = 0;
+  const { controller, posted } = setup({
+    fetchMcpTools: (_onFailure, signal) => {
+      seenSignal = signal;
+      return discovery.promise;
+    },
+    chat: async () => {
+      providerCalls++;
+      return { text: "unexpected" };
+    },
+  });
+  t.after(() => {
+    discovery.resolve([]);
+    controller.dispose();
+  });
+
+  controller.handleMessage({ type: "sendMessage", messageId: "m1", text: "hi" });
+  await settle();
+  assert.equal(controller.isBusy(), true);
+  assert.ok(seenSignal, "discovery receives the turn's cancellation signal");
+  const before = posted.length;
+
+  controller.handleMessage({ type: "cancelMessage" });
+  assert.equal(seenSignal.aborted, true, "Stop aborts the discovery signal");
+  await settle();
+
+  assert.equal(controller.isBusy(), false, "Stop does not wait for discovery to settle");
+  assert.deepEqual(busySequence(posted, before), [false]);
+  assert.equal(providerCalls, 0);
+  assert.ok(posted.some((m) => m.type === "responseComplete" && m.messageId === "m1"));
+  assert.equal(posted.some((m) => m.type === "error"), false, "a cancelled discovery is not an error");
+
+  // The abandoned discovery finally settling changes nothing.
+  discovery.resolve([]);
+  await settle();
+  assert.equal(providerCalls, 0, "a late discovery result cannot start the request");
+  assert.equal(controller.isBusy(), false);
+  assert.equal(posted.some((m) => m.type === "error"), false);
+});

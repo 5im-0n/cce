@@ -1,8 +1,9 @@
 const { spawn } = require("child_process");
 const { stripVTControlCharacters } = require("node:util");
+const { abortReason } = require("../chat/abort");
 const log = require("../config/log").get();
 
-/** @typedef {{ resolve: (value: any) => void, reject: (error: Error) => void, timer: NodeJS.Timeout }} PendingRequest */
+/** @typedef {{ resolve: (value: any) => void, reject: (error: Error) => void, timer: NodeJS.Timeout, cleanup: () => void }} PendingRequest */
 /** @typedef {{ process: import("child_process").ChildProcess, generation: symbol, pending: Map<string, PendingRequest>, buffer: string, stdinFailed: boolean, killTimer?: NodeJS.Timeout }} ProcessEntry */
 /** @typedef {{ generation: symbol, status: string, stderr: string, truncated: boolean, error?: string }} Diagnostics */
 
@@ -42,6 +43,7 @@ function recordError(serverId, generation, message, error) {
 function rejectPending(entry, error) {
   for (const pending of entry.pending.values()) {
     clearTimeout(pending.timer);
+    pending.cleanup();
     pending.reject(error);
   }
   entry.pending.clear();
@@ -120,6 +122,7 @@ function start(server) {
       const pending = entry.pending.get(response?.id);
       if (!pending) continue;
       clearTimeout(pending.timer);
+      pending.cleanup();
       entry.pending.delete(response.id);
       if (response.error) {
         // Callers can log request failures; don't propagate arbitrary server output.
@@ -219,12 +222,17 @@ function stopAll() {
 
 /**
  * Send a JSON-RPC request to a running stdio MCP process.
+ *
+ * An aborted `signal` rejects this request at once and forgets it, so a late
+ * reply is ignored. The shared server process is left alive for other chats.
  * @param {string} serverId
  * @param {string} method
  * @param {object} params
+ * @param {AbortSignal} [signal] - caller cancellation (Stop)
  * @returns {Promise<any>} - JSON-RPC result payload (shape depends on the method)
  */
-function sendRequest(serverId, method, params) {
+function sendRequest(serverId, method, params, signal) {
+  if (signal?.aborted) return Promise.reject(abortReason(signal));
   const entry = processes.get(serverId);
   if (!entry) {
     return Promise.reject(new Error(`MCP server "${serverId}" is not running`));
@@ -236,11 +244,22 @@ function sendRequest(serverId, method, params) {
   return new Promise((resolve, reject) => {
     const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
     const request = JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n";
-    const timer = setTimeout(() => {
+    const onAbort = () => {
+      if (entry.pending.get(id) !== pending) return;
       entry.pending.delete(id);
+      clearTimeout(pending.timer);
+      pending.cleanup();
+      reject(abortReason(signal));
+    };
+    const timer = setTimeout(() => {
+      if (entry.pending.get(id) !== pending) return;
+      entry.pending.delete(id);
+      pending.cleanup();
       reject(new Error(`MCP request timeout for "${method}" on "${serverId}"`));
     }, REQUEST_TIMEOUT);
-    entry.pending.set(id, { resolve, reject, timer });
+    const pending = { resolve, reject, timer, cleanup: () => signal?.removeEventListener("abort", onAbort) };
+    entry.pending.set(id, pending);
+    signal?.addEventListener("abort", onAbort, { once: true });
 
     const stdin = entry.process.stdin;
     if (!stdin?.writable) {

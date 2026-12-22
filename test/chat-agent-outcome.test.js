@@ -480,6 +480,29 @@ test("a rejected overlapping agent run cannot clear the active agent mode", asyn
   assert.equal((await run).aborted, true);
 });
 
+test("an MCP tool call receives the turn's abort signal", async (t) => {
+  let seen;
+  let calls = 0;
+  const { controller } = setup({
+    chat: async () => ++calls === 1
+      ? { text: "", toolCalls: [toolCall("mcp__server__slow")] }
+      : { text: "done" },
+    callMcpTool: (serverId, toolName, args, signal) => {
+      seen = { serverId, toolName, signal };
+      return Promise.resolve("ok");
+    },
+  });
+  t.after(() => controller.dispose());
+
+  const outcome = await controller.runAgentTask({ task: "work" });
+
+  assert.equal(outcome.ok, true);
+  assert.equal(seen.serverId, "server");
+  assert.equal(seen.toolName, "slow");
+  assert.ok(seen.signal instanceof AbortSignal, "the chat turn's signal reaches the MCP call");
+  assert.equal(seen.signal.aborted, false);
+});
+
 test("an agent run compacts without asking, so it cannot hang on a prompt", async () => {
   const { controller, warnings } = setup({ isAgent: true, compactionMode: "ask" });
 

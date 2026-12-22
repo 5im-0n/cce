@@ -1,4 +1,5 @@
 const { randomUUID } = require("node:crypto");
+const { abortReason } = require("../chat/abort");
 
 /** @typedef {import('../config/Settings').McpServer} McpServer */
 
@@ -37,9 +38,12 @@ function parseSse(text, id) {
  * @param {object} params
  * @param {boolean} captureDiagnostics
  * @param {(result: any) => boolean} isValidResult
+ * @param {AbortSignal} [signal] - caller cancellation (Stop); aborts the request at once
  * @returns {Promise<any>}
  */
-async function httpRpcCall(server, method, params, captureDiagnostics, isValidResult) {
+async function httpRpcCall(server, method, params, captureDiagnostics, isValidResult, signal) {
+  // A cancelled caller must not send the request at all.
+  if (signal?.aborted) throw abortReason(signal);
   const id = randomUUID();
   const body = JSON.stringify({ jsonrpc: "2.0", id, method, params });
   /** @type {[string, string][]} */
@@ -58,6 +62,8 @@ async function httpRpcCall(server, method, params, captureDiagnostics, isValidRe
   let complete = false;
   let message = "MCP HTTP request failed.";
   const controller = new AbortController();
+  const onAbort = () => controller.abort(abortReason(signal));
+  signal?.addEventListener("abort", onAbort, { once: true });
   const timeout = setTimeout(() => controller.abort(), 15000);
   try {
     if (!server.url) {
@@ -135,6 +141,9 @@ async function httpRpcCall(server, method, params, captureDiagnostics, isValidRe
     }
     return envelope.result;
   } catch (err) {
+    // A cancelled chat is not a server failure: propagate the abort so the
+    // turn unwinds instead of reporting a timeout or HTTP error.
+    if (signal?.aborted) throw abortReason(signal);
     if (controller.signal.aborted) {
       const timeoutMessage = response
         ? `Timed out reading the MCP HTTP response (HTTP ${response.status}).`
@@ -158,6 +167,7 @@ async function httpRpcCall(server, method, params, captureDiagnostics, isValidRe
     throw mcpError(message, { request: requestPreview, response: responsePreview }, diagnostics);
   } finally {
     clearTimeout(timeout);
+    signal?.removeEventListener("abort", onAbort);
   }
 }
 
