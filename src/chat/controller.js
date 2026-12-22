@@ -30,6 +30,7 @@ const { createApprovalGate } = require("./approvals");
 const { isAbortError, withAbort } = require("./abort");
 const { handleCopyText: copyText } = require("./clipboard");
 const { resolveModelId, getModelReasoning, resolveEffort } = require("./model-choice");
+const { createTokenMeter } = require("./throughput");
 
 /**
  * @typedef {import("../context/estimate").ConversationMessage} ConversationMessage
@@ -1399,21 +1400,58 @@ function createChatController(options) {
       }
     }
     signal?.throwIfAborted();
-    const result = await provider.chat(
-      messages, modelConfig.modelId, modelConfig.endpoint, apiKey,
-      (chunk) => {
-        if (transcript !== conversation) return;
-        turnStreamText += chunk;
-        post({ type: "partialResponse", messageId, text: chunk });
-      },
-      signal,
-      requestTools.length > 0 ? requestTools : undefined,
-      (thinking) => {
-        if (transcript === conversation) post({ type: "thinkingDelta", messageId, text: thinking });
-      },
-      reasoningEffort,
-      modelConfig.requestParameters
-    );
+    // Estimated token production rate for this request. Live updates are
+    // throttled by the meter; the last measurement is kept in the webview
+    // after the turn settles (finish, Stop or error).
+    const rateMeter = createTokenMeter();
+    let streamed = false;
+    /**
+     * @param {boolean} active - true while the request is still streaming.
+     * @returns {void}
+     */
+    const postRate = (active) => {
+      if (transcript !== conversation || disposed) return;
+      const sample = active ? rateMeter.liveSample() : rateMeter.final();
+      if (!sample) return;
+      post({ type: "tokenRate", messageId, active, ...sample });
+    };
+    let result;
+    try {
+      result = await provider.chat(
+        messages, modelConfig.modelId, modelConfig.endpoint, apiKey,
+        (chunk) => {
+          if (transcript !== conversation) return;
+          streamed = true;
+          turnStreamText += chunk;
+          post({ type: "partialResponse", messageId, text: chunk });
+          rateMeter.add(chunk);
+          postRate(true);
+        },
+        signal,
+        requestTools.length > 0 ? requestTools : undefined,
+        (thinking) => {
+          if (transcript !== conversation) return;
+          streamed = true;
+          post({ type: "thinkingDelta", messageId, text: thinking });
+          rateMeter.add(thinking);
+          postRate(true);
+        },
+        reasoningEffort,
+        modelConfig.requestParameters
+      );
+    } catch (err) {
+      // A Stop or a mid-stream failure keeps the rate measured so far.
+      postRate(false);
+      throw err;
+    }
+    // A provider that does not stream produces its text only in the result;
+    // count it so the request still gets a number (over the whole request).
+    if (!streamed) {
+      if (result.text) rateMeter.add(result.text);
+      if (result.thinking) rateMeter.add(result.thinking);
+    }
+    rateMeter.addToolCalls(result.toolCalls);
+    postRate(false);
 
     signal?.throwIfAborted();
     if (turnId && result.toolCalls && result.toolCalls.length > 0) {

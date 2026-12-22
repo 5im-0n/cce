@@ -339,6 +339,22 @@
       display: flex;
       align-items: center;
     }
+    /* A hidden jobs button leaves an empty flex item; drop it so the token
+       rate sits right next to the attach button. */
+    .background-jobs-anchor:has(button[hidden]) {
+      display: none;
+    }
+    .token-rate {
+      color: var(--vscode-descriptionForeground);
+      font-size: 11px;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+      cursor: default;
+      user-select: none;
+    }
+    .token-rate[hidden] {
+      display: none;
+    }
     .input-toolbar button.jobs-btn {
       position: relative;
       background: transparent;
@@ -970,6 +986,7 @@
           </button>
           <div data-ui="jobsMenu" class="background-jobs-menu" role="menu" hidden></div>
         </div>
+        <span data-ui="tokenRate" class="token-rate" hidden></span>
       </div>
       <div class="toolbar-right">
         <select data-ui="modelSelect">
@@ -1011,6 +1028,8 @@
     jobsBtn.hidden = true;
     jobsCount.hidden = true;
     jobsMenu.hidden = true;
+    var tokenRateEl = ui("tokenRate");
+    tokenRateEl.hidden = true;
     var imagePreviewStrip = ui("imagePreviewStrip");
     var editBanner = ui("editBanner");
     var cancelEditBtn = ui("cancelEditBtn");
@@ -1906,6 +1925,28 @@
       return box;
     }
 
+    // ── token throughput ──
+    // The host posts the estimated generation speed of a model request while
+    // it streams and once when it settles. The last number stays visible next
+    // to the attach button until the chat is reset (new session, cleared,
+    // replayed) — it is not persisted across reloads.
+    function resetTokenRate() {
+      tokenRateEl.hidden = true;
+      tokenRateEl.textContent = "";
+      tokenRateEl.title = "";
+    }
+
+    function renderTokenRate(m) {
+      var rate = Number(m.tokensPerSecond);
+      if (!Number.isFinite(rate) || rate <= 0) return;
+      var display = rate >= 100 ? String(Math.round(rate)) : rate.toFixed(1);
+      var tokens = Number(m.tokens) > 0 ? Math.round(Number(m.tokens)) : 0;
+      var seconds = Number(m.durationMs) > 0 ? Number(m.durationMs) / 1000 : 0;
+      tokenRateEl.textContent = "\u2248 " + display + " t/s";
+      tokenRateEl.title = "\u2248 " + tokens + " tokens in " + seconds.toFixed(1) + "s" + (m.active === true ? " (generating\u2026)" : "") + " \u2014 estimated";
+      tokenRateEl.hidden = false;
+    }
+
     // ── host messages ──
     function receive(m) {
 
@@ -1924,10 +1965,12 @@
       } else if (m.type === "sessionSwitched") {
         resetComposerSubmission();
         closeJobsMenu();
+        resetTokenRate();
 
       } else if (m.type === "clearChat") {
         resetComposerSubmission();
         resetTranscriptCopyState();
+        resetTokenRate();
         closeStream();
         hideThinking();
         toolBoxes = {};
@@ -1940,6 +1983,7 @@
       } else if (m.type === "historyRestored") {
         // A replay (including after an accepted edit) is not a session reset.
         resetTranscriptCopyState();
+        resetTokenRate();
         pendingApprovals.clear();
         updateStatus(isStreaming, false);
         closeStream();
@@ -2050,6 +2094,8 @@
         resolveApproval(m.approvalId, m.reason);
       } else if (m.type === "backgroundJobsChanged") {
         renderBackgroundJobs(m.jobs);
+      } else if (m.type === "tokenRate") {
+        renderTokenRate(m);
       } else if (m.type === "backgroundTurnStarted") {
         // A host-started follow-up has no user bubble or composer submission.
         closeStream();
