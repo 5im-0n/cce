@@ -104,20 +104,21 @@ test("a live rate shows while streaming and stays visible after the turn finishe
 
   pane.receive({ type: "tokenRate", messageId: "m1", active: true, tokens: 20, durationMs: 250, tokensPerSecond: 80 });
   assert.equal(rate.hidden, false);
-  assert.equal(rate.textContent, "80.0 t/s");
-  assert.match(rate.title, /20 tokens in 0\.3s/, "the tooltip explains the measurement");
+  // The rate is an estimate, so both the label and the tooltip say so.
+  assert.equal(rate.textContent, "≈80.0 t/s");
+  assert.match(rate.title, /≈20 tokens in 0\.3s/, "the tooltip explains the measurement");
   assert.match(rate.title, /generating/);
 
   pane.receive({ type: "tokenRate", messageId: "m1", active: false, tokens: 40, durationMs: 500, tokensPerSecond: 80 });
   assert.equal(rate.hidden, false);
-  assert.equal(rate.textContent, "80.0 t/s");
+  assert.equal(rate.textContent, "≈80.0 t/s");
   assert.doesNotMatch(rate.title, /generating/);
 
   pane.receive({ type: "partialResponse", messageId: "m1", text: "Done." });
   pane.receive({ type: "responseComplete", messageId: "m1" });
   pane.receive({ type: "busyChanged", busy: false });
   assert.equal(rate.hidden, false, "the number stays visible after the response finishes");
-  assert.equal(rate.textContent, "80.0 t/s");
+  assert.equal(rate.textContent, "≈80.0 t/s");
 });
 
 test("fast and slow rates are formatted readably", () => {
@@ -125,13 +126,13 @@ test("fast and slow rates are formatted readably", () => {
   const rate = pane.ui("tokenRate");
 
   pane.receive({ type: "tokenRate", messageId: "m1", active: false, tokens: 1000, durationMs: 4000, tokensPerSecond: 123.6 });
-  assert.equal(rate.textContent, "124 t/s", "three-digit rates drop the decimal");
+  assert.equal(rate.textContent, "≈124 t/s", "three-digit rates drop the decimal");
 
   pane.receive({ type: "tokenRate", messageId: "m1", active: false, tokens: 100, durationMs: 1000, tokensPerSecond: 99.4 });
-  assert.equal(rate.textContent, "99.4 t/s");
+  assert.equal(rate.textContent, "≈99.4 t/s");
 
   pane.receive({ type: "tokenRate", messageId: "m1", active: false, tokens: 5, durationMs: 1000, tokensPerSecond: 4.25 });
-  assert.equal(rate.textContent, "4.3 t/s");
+  assert.equal(rate.textContent, "≈4.3 t/s");
 });
 
 test("a measurement without tokens is ignored instead of flashing a zero", () => {
@@ -144,7 +145,7 @@ test("a measurement without tokens is ignored instead of flashing a zero", () =>
   pane.receive({ type: "tokenRate", messageId: "m1", active: false, tokens: 10, durationMs: 250, tokensPerSecond: 40 });
   assert.equal(rate.hidden, false);
   pane.receive({ type: "tokenRate", messageId: "m2", active: false, tokens: 0, durationMs: 0, tokensPerSecond: NaN });
-  assert.equal(rate.textContent, "40.0 t/s", "a later invalid measurement keeps the previous number");
+  assert.equal(rate.textContent, "≈40.0 t/s", "a later invalid measurement keeps the previous number");
 });
 
 test("switching, clearing or replaying a session resets the indicator", () => {
