@@ -1942,7 +1942,7 @@
       var display = rate >= 100 ? String(Math.round(rate)) : rate.toFixed(1);
       var tokens = Number(m.tokens) > 0 ? Math.round(Number(m.tokens)) : 0;
       var seconds = Number(m.durationMs) > 0 ? Number(m.durationMs) / 1000 : 0;
-      tokenRateEl.textContent = "\u2248 " + display + " t/s";
+      tokenRateEl.textContent = "\u2248" + display + " t/s";
       tokenRateEl.title = "\u2248" + tokens + " tokens in " + seconds.toFixed(1) + "s" + (m.active === true ? " (generating\u2026)" : "") + " \u2014 estimated";
       tokenRateEl.hidden = false;
     }
