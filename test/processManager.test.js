@@ -154,6 +154,27 @@ test("start with no command is a no-op", () => {
   assert.equal(pm.isRunning("nocommand"), false);
 });
 
+// spawn with shell:true concatenates an args array unescaped (Node DEP0190),
+// so the module composes one quoted command line and passes a single string.
+test("start passes one quoted command line instead of an args array", (t) => {
+  const child = fakeChild(106);
+  /** @type {unknown[][]} */
+  const calls = [];
+  mockSpawn(t, (...args) => { calls.push(args); return child; });
+  pm.start({
+    id: "quoted",
+    command: "my server",
+    args: ["--dir", "C:\\Program Files\\x", 'say "hi"', "a&b", ""],
+  });
+  child.emit("exit", 0, null);
+
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].length, 2, "spawn receives only the command line and options");
+  assert.equal(calls[0][0], process.platform === "win32"
+    ? '"my server" --dir "C:\\Program Files\\x" "say \\"hi\\"" "a&b" ""'
+    : '\'my server\' \'--dir\' \'C:\\Program Files\\x\' \'say "hi"\' \'a&b\' \'\'');
+});
+
 // ── stop / force-kill ───────────────────────────────────────
 
 test("stop terminates a cooperative process with SIGTERM", async (t) => {
@@ -338,9 +359,9 @@ test("stop retains diagnostics and late events cannot affect a replacement or un
 test("records synchronous and asynchronous spawn failures without leaking details into logs", async (t) => {
   const failed = fakeChild(undefined);
   const replacement = fakeChild(104);
-  mockSpawn(t, (command) => {
-    if (command === "invalid") throw new Error("private-spawn-argument");
-    return command === "missing" ? failed : replacement;
+  mockSpawn(t, (commandLine) => {
+    if (commandLine.includes("invalid")) throw new Error("private-spawn-argument");
+    return commandLine.includes("missing") ? failed : replacement;
   });
   const id = "spawn-failure";
   assert.equal(pm.start({ id, command: "invalid" }), undefined);

@@ -59,6 +59,39 @@ function failStdin(serverId, entry, error) {
 }
 
 /**
+ * Quote one argument so the shell hands it to the server unchanged.
+ * Windows follows the CommandLineToArgvW rules (cmd.exe does no escaping of
+ * its own); POSIX uses plain single quotes.
+ * @param {string} arg
+ * @param {boolean} windows
+ * @returns {string}
+ */
+function quoteArgument(arg, windows) {
+  if (!windows) return `'${arg.replace(/'/g, `'\\''`)}'`;
+  if (arg === "") return '""';
+  if (!/[\s"&|<>^()%!,;=]/.test(arg)) return arg;
+  // A backslash before a quote would escape it, and backslashes before the
+  // closing quote would escape the quote we add, so both are doubled.
+  const body = arg.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1");
+  return `"${body}"`;
+}
+
+/**
+ * Build one shell command line from a command and its arguments.
+ * `spawn` with `shell: true` concatenates an args array without escaping and
+ * trips Node's DEP0190 warning, so the line is composed here and passed as a
+ * single string.
+ * @param {string} command
+ * @param {string[]} args
+ * @returns {string}
+ */
+function formatCommandLine(command, args) {
+  const windows = process.platform === "win32";
+  const parts = [command, ...args].map((part) => quoteArgument(String(part), windows));
+  return parts.join(" ");
+}
+
+/**
  * Start a stdio MCP server process. A new attempt replaces the previous diagnostics.
  * @param {{ id: string, command?: string, args?: string[] }} server
  * @returns {number|undefined} - pid, or undefined if already running or unable to start.
@@ -83,7 +116,7 @@ function start(server) {
   /** @type {import("child_process").ChildProcess} */
   let proc;
   try {
-    proc = spawn(server.command, server.args || [], {
+    proc = spawn(formatCommandLine(server.command, server.args || []), {
       stdio: ["pipe", "pipe", "pipe"],
       shell: true,
       env: { ...process.env },
